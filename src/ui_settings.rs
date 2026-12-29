@@ -21,9 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, PostMessageW, RegisterClassW, SetCursor,
-    SetForegroundWindow, ShowWindow, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_HAND, SW_HIDE,
-    SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    SetForegroundWindow, ShowWindow, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_HAND,
+    MINMAXINFO, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 
 pub const WM_SETTINGS_CHANGED: u32 = WM_APP + 40;
@@ -50,6 +51,9 @@ enum SettingsAction {
     ToggleRevert,
     ToggleTaskbarVolume,
     SetVolumeStep(u32),
+    ToggleAudioOutputCycle,
+    ToggleStartMiddleSearch,
+    ToggleShiftMclickPrimary,
     ToggleAutostart,
     SetTheme(ThemeMode),
     ToggleHotkeys,
@@ -80,6 +84,8 @@ struct SettingsState {
     capturing_leader: bool,
     picking_app: bool,
     running_apps: Vec<String>,
+    scroll_y: f32,
+    content_h: f32,
 }
 
 thread_local! {
@@ -104,11 +110,16 @@ pub fn create_settings_window(main_hwnd: HWND, config: AppConfig) -> HWND {
             WS_EX_APPWINDOW,
             class_name,
             w!("SecondChance Ayarlar"),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            WS_OVERLAPPED
+                | WS_CAPTION
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_THICKFRAME,
             180,
-            120,
+            80,
             560,
-            640,
+            720,
             None,
             None,
             hinst,
@@ -135,6 +146,8 @@ pub fn create_settings_window(main_hwnd: HWND, config: AppConfig) -> HWND {
                 capturing_leader: false,
                 picking_app: false,
                 running_apps: Vec::new(),
+                scroll_y: 0.0,
+                content_h: 0.0,
             });
         });
 
@@ -291,7 +304,7 @@ fn paint_settings(st: &mut SettingsState) {
             zi += 1;
         }
 
-        let mut y = 96.0;
+        let mut y = 96.0 - st.scroll_y;
 
         match st.tab {
             Tab::General => {
@@ -538,7 +551,49 @@ fn paint_settings(st: &mut SettingsState) {
                     action: SettingsAction::ToggleTaskbarVolume,
                 });
                 zi += 1;
-                y += 52.0;
+                y += 46.0;
+
+                // Toggle: Ctrl + Scroll audio output switching
+                let ao_rc = D2D_RECT_F {
+                    left: pad,
+                    top: y,
+                    right: w - pad,
+                    bottom: y + 36.0,
+                };
+                draw_row_card(&rt, ao_rc.left, ao_rc.top, ao_rc.right, ao_rc.bottom, st.hover_idx == Some(zi), &pal);
+                draw_text(&rt, "Ctrl + Scroll ses çıkışı değiştirme", &st.d2d.font_body, D2D_RECT_F { left: ao_rc.left + 14.0, top: ao_rc.top, right: ao_rc.right - 70.0, bottom: ao_rc.bottom }, pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                draw_toggle(&rt, ao_rc.right - 54.0, ao_rc.top + 8.0, st.config.audio_output_cycle_enabled, pal.accent, pal.accent_text, pal.text_secondary, pal.text_secondary);
+                st.zones.push(Zone { rect: ao_rc, action: SettingsAction::ToggleAudioOutputCycle });
+                zi += 1;
+                y += 40.0;
+
+                // Toggle: Start button middle-click opens Search
+                let sm_rc = D2D_RECT_F {
+                    left: pad,
+                    top: y,
+                    right: w - pad,
+                    bottom: y + 36.0,
+                };
+                draw_row_card(&rt, sm_rc.left, sm_rc.top, sm_rc.right, sm_rc.bottom, st.hover_idx == Some(zi), &pal);
+                draw_text(&rt, "Başlat orta tık ile Windows Arama", &st.d2d.font_body, D2D_RECT_F { left: sm_rc.left + 14.0, top: sm_rc.top, right: sm_rc.right - 70.0, bottom: sm_rc.bottom }, pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                draw_toggle(&rt, sm_rc.right - 54.0, sm_rc.top + 8.0, st.config.start_middle_click_search_enabled, pal.accent, pal.accent_text, pal.text_secondary, pal.text_secondary);
+                st.zones.push(Zone { rect: sm_rc, action: SettingsAction::ToggleStartMiddleSearch });
+                zi += 1;
+                y += 40.0;
+
+                // Toggle: Shift + Middle-click toggles Primary-only mode
+                let sp_rc = D2D_RECT_F {
+                    left: pad,
+                    top: y,
+                    right: w - pad,
+                    bottom: y + 36.0,
+                };
+                draw_row_card(&rt, sp_rc.left, sp_rc.top, sp_rc.right, sp_rc.bottom, st.hover_idx == Some(zi), &pal);
+                draw_text(&rt, "Shift + Orta tık Yalnız 1. ekran geçişi", &st.d2d.font_body, D2D_RECT_F { left: sp_rc.left + 14.0, top: sp_rc.top, right: sp_rc.right - 70.0, bottom: sp_rc.bottom }, pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                draw_toggle(&rt, sp_rc.right - 54.0, sp_rc.top + 8.0, st.config.shift_mclick_primary_enabled, pal.accent, pal.accent_text, pal.text_secondary, pal.text_secondary);
+                st.zones.push(Zone { rect: sp_rc, action: SettingsAction::ToggleShiftMclickPrimary });
+                zi += 1;
+                y += 48.0;
 
                 draw_section_label(&rt, &st.d2d, "Sistem ve görünüm", y, w, &pal);
                 y += 22.0;
@@ -821,6 +876,7 @@ fn paint_settings(st: &mut SettingsState) {
                     rect: reset_rc,
                     action: SettingsAction::ResetChords,
                 });
+                y += 42.0;
             }
             Tab::Rules => {
                 let master_rc = D2D_RECT_F {
@@ -1077,6 +1133,7 @@ fn paint_settings(st: &mut SettingsState) {
         if rt.EndDraw(None, None).is_err() {
             st.d2d.drop_target();
         }
+        st.content_h = (y + st.scroll_y + 28.0).max(h);
     }
 }
 
@@ -1105,6 +1162,42 @@ unsafe extern "system" fn settings_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            let scale = dpi_scale(hwnd);
+            mmi.ptMinTrackSize.x = (520.0 * scale) as i32;
+            mmi.ptMinTrackSize.y = (520.0 * scale) as i32;
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            SETTINGS_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    let scale = dpi_scale(hwnd);
+                    let mut rc = windows::Win32::Foundation::RECT::default();
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+                    let h = (rc.bottom - rc.top).max(1) as f32 / scale;
+                    let max_scroll = (st.content_h - h).max(0.0);
+                    st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32;
+            SETTINGS_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    let scale = dpi_scale(hwnd);
+                    let mut rc = windows::Win32::Foundation::RECT::default();
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+                    let h = (rc.bottom - rc.top).max(1) as f32 / scale;
+                    let max_scroll = (st.content_h - h).max(0.0);
+                    st.scroll_y = (st.scroll_y - delta * 0.35).clamp(0.0, max_scroll);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            });
+            LRESULT(0)
+        }
         WM_PAINT => {
             SETTINGS_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
@@ -1163,6 +1256,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                 st.picking_app = false;
                                 st.hover_idx = None;
                                 st.status_msg = None;
+                                st.scroll_y = 0.0;
                             }
                             SettingsAction::ToggleMode(m) => {
                                 if st.config.toggle_mode(m) {
@@ -1196,6 +1290,24 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             SettingsAction::SetVolumeStep(pct) => {
                                 st.config.volume_step_pct = pct;
+                                st.config.save();
+                                notify_main = Some(st.main_hwnd);
+                            }
+                            SettingsAction::ToggleAudioOutputCycle => {
+                                st.config.audio_output_cycle_enabled =
+                                    !st.config.audio_output_cycle_enabled;
+                                st.config.save();
+                                notify_main = Some(st.main_hwnd);
+                            }
+                            SettingsAction::ToggleStartMiddleSearch => {
+                                st.config.start_middle_click_search_enabled =
+                                    !st.config.start_middle_click_search_enabled;
+                                st.config.save();
+                                notify_main = Some(st.main_hwnd);
+                            }
+                            SettingsAction::ToggleShiftMclickPrimary => {
+                                st.config.shift_mclick_primary_enabled =
+                                    !st.config.shift_mclick_primary_enabled;
                                 st.config.save();
                                 notify_main = Some(st.main_hwnd);
                             }

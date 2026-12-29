@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod audio_output;
 mod config;
 mod d2d;
 mod display;
@@ -16,8 +17,8 @@ use config::{
 };
 use display::{
     cycle_primary_display, enumerate_monitors, get_current_topology,
-    list_running_process_names, move_foreground_window_to_next_monitor,
-    move_window_to_next_monitor, set_primary_display, set_refresh_rate, set_topology,
+    list_running_process_names, move_foreground_window_to_next_monitor, set_primary_display,
+    set_refresh_rate, set_topology,
 };
 use icon::create_tray_icon;
 use std::cell::RefCell;
@@ -30,9 +31,9 @@ use ui_flyout::{
     WM_FLYOUT_EXIT, WM_FLYOUT_OPEN_SETTINGS, WM_FLYOUT_SET_MODE, WM_FLYOUT_SET_PRIMARY,
 };
 use ui_osd::{
-    create_osd_window, hide_osd, is_revert_active, set_osd_theme, show_osd_info, show_osd_preview,
-    show_osd_revert, show_osd_shortcuts, show_osd_volume, toggle_osd_shortcuts, SHORTCUTS_VISIBLE,
-    WM_OSD_KEEP, WM_OSD_REVERT,
+    create_osd_window, hide_osd, is_revert_active, set_osd_theme, show_osd_audio_output,
+    show_osd_info, show_osd_preview, show_osd_revert, show_osd_shortcuts, show_osd_volume,
+    toggle_osd_shortcuts, SHORTCUTS_VISIBLE, WM_OSD_KEEP, WM_OSD_REVERT,
 };
 use ui_settings::{
     create_settings_window, get_settings_config, open_settings_window, WM_SETTINGS_CHANGED,
@@ -49,10 +50,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
-    INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_BACK,
+    VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
@@ -63,11 +63,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON,
-    KBDLLHOOKSTRUCT, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MSLLHOOKSTRUCT, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSW,
+    KBDLLHOOKSTRUCT, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSLLHOOKSTRUCT, MSG,
+    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -78,9 +77,7 @@ const WM_CHORD_KEY: u32 = WM_APP + 4;
 const WM_CHORD_CANCEL: u32 = WM_APP + 5;
 const WM_HOOK_TASKBAR_WHEEL: u32 = WM_APP + 6;
 const WM_HOOK_START_MCLICK: u32 = WM_APP + 7;
-const WM_HOOK_TASKBAR_RCLICK: u32 = WM_APP + 8;
-
-const SELF_INJECT_TAG: usize = 0x5E_C0_4D_11;
+const WM_HOOK_AUDIO_CYCLE: u32 = WM_APP + 8;
 
 const TIMER_SCROLL_APPLY: usize = 100;
 const TIMER_CHORD_TIMEOUT: usize = 101;
@@ -102,7 +99,9 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 static HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
 static TASKBAR_VOLUME_ENABLED: AtomicBool = AtomicBool::new(true);
-static TASKBAR_MENU_ENABLED: AtomicBool = AtomicBool::new(true);
+static AUDIO_OUTPUT_CYCLE_ENABLED: AtomicBool = AtomicBool::new(true);
+static START_MCLICK_SEARCH_ENABLED: AtomicBool = AtomicBool::new(true);
+static SHIFT_MCLICK_PRIMARY_ENABLED: AtomicBool = AtomicBool::new(true);
 static CHORD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CHORD_ARMED_AT_MS: AtomicU64 = AtomicU64::new(0);
 // 0 = Win+Backspace, 1 = AltGr+RShift, 2 = Ctrl+Space, 3 = Custom
@@ -113,7 +112,9 @@ static CUSTOM_LEADER_VK: AtomicU32 = AtomicU32::new(0);
 fn sync_leader_atomics(cfg: &AppConfig) {
     HOTKEYS_ENABLED.store(cfg.hotkeys_enabled, Ordering::Relaxed);
     TASKBAR_VOLUME_ENABLED.store(cfg.taskbar_volume_enabled, Ordering::Relaxed);
-    TASKBAR_MENU_ENABLED.store(cfg.taskbar_menu_enabled, Ordering::Relaxed);
+    AUDIO_OUTPUT_CYCLE_ENABLED.store(cfg.audio_output_cycle_enabled, Ordering::Relaxed);
+    START_MCLICK_SEARCH_ENABLED.store(cfg.start_middle_click_search_enabled, Ordering::Relaxed);
+    SHIFT_MCLICK_PRIMARY_ENABLED.store(cfg.shift_mclick_primary_enabled, Ordering::Relaxed);
     let pid = match cfg.leader_preset {
         LeaderPreset::WinBackspace => 0,
         LeaderPreset::AltGrRightShift => 1,
@@ -618,181 +619,6 @@ unsafe fn open_windows_search() {
     let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
 }
 
-unsafe fn replay_native_right_click() {
-    let inputs = [
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_RIGHTDOWN,
-                    time: 0,
-                    dwExtraInfo: SELF_INJECT_TAG,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_RIGHTUP,
-                    time: 0,
-                    dwExtraInfo: SELF_INJECT_TAG,
-                },
-            },
-        },
-    ];
-    let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
-}
-
-fn show_taskbar_app_menu(hwnd: HWND, pt: POINT, app: volume::TaskbarAppWindow) {
-    const CMD_TOPMOST: usize = 2001;
-    const CMD_MOVE_MON: usize = 2002;
-    const CMD_MUTE: usize = 2003;
-    const CMD_OPACITY_100: usize = 2010;
-    const CMD_OPACITY_85: usize = 2011;
-    const CMD_OPACITY_70: usize = 2012;
-    const CMD_OPACITY_55: usize = 2013;
-    const CMD_MINIMIZE: usize = 2020;
-    const CMD_MAXIMIZE: usize = 2021;
-    const CMD_CLOSE: usize = 2022;
-    const CMD_OPEN_LOC: usize = 2030;
-    const CMD_KILL: usize = 2031;
-    const CMD_NATIVE_MENU: usize = 2099;
-
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
-        };
-
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | if app.is_topmost { MF_CHECKED } else { MF_UNCHECKED },
-            CMD_TOPMOST,
-            w!("Her zaman üstte (Always on Top)"),
-        );
-        let _ = AppendMenuW(menu, MF_STRING, CMD_MOVE_MON, w!("Diğer monitöre taşı"));
-
-        if let Ok(sub) = CreatePopupMenu() {
-            let _ = AppendMenuW(sub, MF_STRING, CMD_OPACITY_100, w!("%100 (Normal)"));
-            let _ = AppendMenuW(sub, MF_STRING, CMD_OPACITY_85, w!("%85"));
-            let _ = AppendMenuW(sub, MF_STRING, CMD_OPACITY_70, w!("%70"));
-            let _ = AppendMenuW(sub, MF_STRING, CMD_OPACITY_55, w!("%55"));
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Saydamlık"));
-        }
-
-        match app.is_muted {
-            Some(muted) => {
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | if muted { MF_CHECKED } else { MF_UNCHECKED },
-                    CMD_MUTE,
-                    if muted { w!("Sesi aç") } else { w!("Sesi kapat") },
-                );
-            }
-            None => {
-                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, CMD_MUTE, w!("Ses oturumu yok"));
-            }
-        }
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, CMD_MINIMIZE, w!("Küçült"));
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_MAXIMIZE,
-            if app.is_maximized {
-                w!("Geri yükle")
-            } else {
-                w!("Ekranı kapla")
-            },
-        );
-        let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE, w!("Pencereyi kapat"));
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        if app.exe_path.is_some() {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_LOC, w!("Dosya konumunu aç"));
-        }
-        let _ = AppendMenuW(menu, MF_STRING, CMD_KILL, w!("Görevi sonlandır"));
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_NATIVE_MENU,
-            w!("Klasik Windows menüsü (Shift + Sağ Tık)"),
-        );
-
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-            pt.x,
-            pt.y,
-            0,
-            hwnd,
-            None,
-        )
-        .0 as usize;
-        let _ = DestroyMenu(menu);
-
-        match cmd {
-            CMD_TOPMOST => {
-                let now_top = volume::toggle_window_topmost(app.hwnd);
-                show_osd_info(
-                    app.label,
-                    if now_top {
-                        "Her zaman üstte açıldı."
-                    } else {
-                        "Her zaman üstte kapatıldı."
-                    },
-                );
-            }
-            CMD_MOVE_MON => match move_window_to_next_monitor(app.hwnd) {
-                Ok(dest) => show_osd_info("Pencere taşındı", dest),
-                Err(e) => show_osd_info("Pencere taşınamadı", e),
-            },
-            CMD_MUTE => match volume::toggle_app_mute(app.pid) {
-                Ok(muted) => show_osd_info(
-                    app.label,
-                    if muted {
-                        "Sesi kapatıldı."
-                    } else {
-                        "Sesi açıldı."
-                    },
-                ),
-                Err(e) => show_osd_info("Ses değiştirilemedi", e),
-            },
-            CMD_OPACITY_100 => volume::set_window_opacity(app.hwnd, 100),
-            CMD_OPACITY_85 => volume::set_window_opacity(app.hwnd, 85),
-            CMD_OPACITY_70 => volume::set_window_opacity(app.hwnd, 70),
-            CMD_OPACITY_55 => volume::set_window_opacity(app.hwnd, 55),
-            CMD_MINIMIZE => volume::minimize_window(app.hwnd),
-            CMD_MAXIMIZE => volume::toggle_maximize_window(app.hwnd, app.is_maximized),
-            CMD_CLOSE => volume::close_window(app.hwnd),
-            CMD_OPEN_LOC => {
-                if let Some(path) = app.exe_path {
-                    volume::open_exe_location(&path);
-                }
-            }
-            CMD_KILL => match volume::kill_process(app.pid) {
-                Ok(()) => show_osd_info(app.label, "Görev sonlandırıldı."),
-                Err(e) => show_osd_info("Sonlandırılamadı", e),
-            },
-            CMD_NATIVE_MENU => {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetCursorPos(pt.x, pt.y);
-                replay_native_right_click();
-            }
-            _ => {}
-        }
-    }
-}
-
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let raw = MAIN_HWND_RAW.load(Ordering::Relaxed);
@@ -804,19 +630,26 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if msg == WM_MOUSEWHEEL {
                 let delta = ((info.mouseData >> 16) as i16) as isize;
                 if delta != 0 {
-                    if let Some(rc) = get_tray_rect(hwnd) {
-                        if info.pt.x >= rc.left
-                            && info.pt.x <= rc.right
-                            && info.pt.y >= rc.top
-                            && info.pt.y <= rc.bottom
-                        {
-                            let _ = PostMessageW(hwnd, WM_HOOK_WHEEL, WPARAM(delta as usize), LPARAM(0));
-                            return LRESULT(1);
-                        }
+                    let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    let on_tray = get_tray_rect(hwnd)
+                        .map(|rc| {
+                            info.pt.x >= rc.left
+                                && info.pt.x <= rc.right
+                                && info.pt.y >= rc.top
+                                && info.pt.y <= rc.bottom
+                        })
+                        .unwrap_or(false);
+                    let on_taskbar = on_tray || volume::is_point_on_taskbar(info.pt);
+
+                    if ctrl_down && on_taskbar && AUDIO_OUTPUT_CYCLE_ENABLED.load(Ordering::Relaxed) {
+                        let _ = PostMessageW(hwnd, WM_HOOK_AUDIO_CYCLE, WPARAM(delta as usize), LPARAM(0));
+                        return LRESULT(1);
                     }
-                    if TASKBAR_VOLUME_ENABLED.load(Ordering::Relaxed)
-                        && volume::is_point_on_taskbar(info.pt)
-                    {
+                    if on_tray {
+                        let _ = PostMessageW(hwnd, WM_HOOK_WHEEL, WPARAM(delta as usize), LPARAM(0));
+                        return LRESULT(1);
+                    }
+                    if TASKBAR_VOLUME_ENABLED.load(Ordering::Relaxed) && on_taskbar {
                         let packed = ((info.pt.x as i16 as u16) as usize)
                             | (((info.pt.y as i16 as u16) as usize) << 16);
                         let _ = PostMessageW(
@@ -828,7 +661,10 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         return LRESULT(1);
                     }
                 }
-            } else if msg == WM_MBUTTONUP && volume::is_point_on_taskbar(info.pt) {
+            } else if msg == WM_MBUTTONUP
+                && START_MCLICK_SEARCH_ENABLED.load(Ordering::Relaxed)
+                && volume::is_point_on_taskbar(info.pt)
+            {
                 let packed = ((info.pt.x as i16 as u16) as usize)
                     | (((info.pt.y as i16 as u16) as usize) << 16);
                 let _ = PostMessageW(
@@ -837,21 +673,6 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     WPARAM(0),
                     LPARAM(packed as isize),
                 );
-            } else if msg == WM_RBUTTONUP
-                && info.dwExtraInfo != SELF_INJECT_TAG
-                && TASKBAR_MENU_ENABLED.load(Ordering::Relaxed)
-                && (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) == 0
-                && volume::is_point_on_taskbar(info.pt)
-            {
-                let packed = ((info.pt.x as i16 as u16) as usize)
-                    | (((info.pt.y as i16 as u16) as usize) << 16);
-                let _ = PostMessageW(
-                    hwnd,
-                    WM_HOOK_TASKBAR_RCLICK,
-                    WPARAM(0),
-                    LPARAM(packed as isize),
-                );
-                return LRESULT(1);
             }
         }
     }
@@ -894,7 +715,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                     APP_STATE.with(|cell| {
                         if let Some(st) = cell.borrow_mut().as_mut() {
-                            if shift_down {
+                            if shift_down && SHIFT_MCLICK_PRIMARY_ENABLED.load(Ordering::Relaxed) {
                                 handle_shift_middle_click(st);
                             } else {
                                 handle_cycle_primary(st);
@@ -943,23 +764,19 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_HOOK_AUDIO_CYCLE => {
+            let delta = wparam.0 as isize;
+            match audio_output::cycle_audio_output(delta > 0) {
+                Ok(res) => show_osd_audio_output(res.name, res.index, res.total),
+                Err(e) => show_osd_info("Ses çıkışı değiştirilemedi", e),
+            }
+            LRESULT(0)
+        }
         WM_HOOK_START_MCLICK => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if volume::is_point_on_start_button(POINT { x, y }) {
                 open_windows_search();
-            }
-            LRESULT(0)
-        }
-        WM_HOOK_TASKBAR_RCLICK => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let pt = POINT { x, y };
-            if let Some(app) = volume::find_app_window_at_taskbar_point(pt) {
-                show_taskbar_app_menu(hwnd, pt, app);
-            } else {
-                // Not an app button (Start/empty taskbar/tray icon): pass click through to Windows
-                replay_native_right_click();
             }
             LRESULT(0)
         }

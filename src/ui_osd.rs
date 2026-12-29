@@ -52,6 +52,11 @@ pub enum OsdContent {
         is_muted: bool,
         is_master: bool,
     },
+    AudioOutput {
+        name: String,
+        index: usize,
+        total: usize,
+    },
     RevertConfirm {
         mode: DisplayMode,
         total_ms: u32,
@@ -381,6 +386,41 @@ fn draw_speaker_icon(
                     rt.DrawLine(D2D_POINT_2F { x: x + 21.0, y: y + 4.5 }, D2D_POINT_2F { x: x + 21.0, y: y + 17.5 }, &b, 1.7, None);
                 }
             }
+        }
+    }
+}
+
+pub fn show_osd_audio_output(name: String, index: usize, total: usize) {
+    OSD_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            SHORTCUTS_VISIBLE.store(false, Ordering::Relaxed);
+            st.content = Some(OsdContent::AudioOutput { name, index, total });
+            st.hover_btn = 0;
+            position_bottom_center(st, 360.0, 82.0);
+            unsafe {
+                let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
+                let _ = SetTimer(st.hwnd, TIMER_HIDE, 1800, None);
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
+fn draw_output_icon(rt: &ID2D1HwndRenderTarget, x: f32, y: f32, accent: Rgba, soft: Rgba) {
+    unsafe {
+        if let Some(fb) = brush(rt, soft) {
+            rt.FillRoundedRectangle(&rrect(x, y, x + 36.0, y + 36.0, 8.0), &fb);
+        }
+        if let Some(ab) = brush(rt, accent) {
+            // Headphone arch
+            let left_ear = rrect(x + 8.0, y + 18.0, x + 13.5, y + 28.0, 2.5);
+            let right_ear = rrect(x + 22.5, y + 18.0, x + 28.0, y + 28.0, 2.5);
+            rt.FillRoundedRectangle(&left_ear, &ab);
+            rt.FillRoundedRectangle(&right_ear, &ab);
+            rt.DrawLine(D2D_POINT_2F { x: x + 10.5, y: y + 19.0 }, D2D_POINT_2F { x: x + 10.5, y: y + 13.0 }, &ab, 2.2, None);
+            rt.DrawLine(D2D_POINT_2F { x: x + 10.5, y: y + 13.0 }, D2D_POINT_2F { x: x + 18.0, y: y + 8.5 }, &ab, 2.2, None);
+            rt.DrawLine(D2D_POINT_2F { x: x + 18.0, y: y + 8.5 }, D2D_POINT_2F { x: x + 25.5, y: y + 13.0 }, &ab, 2.2, None);
+            rt.DrawLine(D2D_POINT_2F { x: x + 25.5, y: y + 13.0 }, D2D_POINT_2F { x: x + 25.5, y: y + 19.0 }, &ab, 2.2, None);
         }
     }
 }
@@ -809,6 +849,60 @@ fn paint_osd(st: &mut OsdState) {
                                 &rrect(track_left, track_top, fill_right, track_bot, 2.5),
                                 &fb,
                             );
+                        }
+                    }
+                }
+                OsdContent::AudioOutput { name, index, total } => {
+                    draw_output_icon(&rt, 16.0, 22.0, pal.accent, pal.accent_soft);
+                    draw_text(
+                        &rt,
+                        "Ses Çıkışı",
+                        &st.d2d.font_caption,
+                        D2D_RECT_F {
+                            left: 64.0,
+                            top: 13.0,
+                            right: w - 18.0,
+                            bottom: 30.0,
+                        },
+                        pal.text_secondary,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    draw_text(
+                        &rt,
+                        &name,
+                        &st.d2d.font_body_semi,
+                        D2D_RECT_F {
+                            left: 64.0,
+                            top: 29.0,
+                            right: w - 18.0,
+                            bottom: 53.0,
+                        },
+                        pal.text_primary,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+
+                    if total > 1 {
+                        let gap = 10.0;
+                        let total_w = (total.saturating_sub(1)) as f32 * gap;
+                        let start_x = w * 0.5 - total_w * 0.5;
+                        for i in 0..total {
+                            let is_cur = i == index;
+                            let color = if is_cur {
+                                pal.accent
+                            } else {
+                                pal.text_secondary.with_alpha(0.45)
+                            };
+                            if let Some(db) = brush(&rt, color) {
+                                let ellipse = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F {
+                                        x: start_x + i as f32 * gap,
+                                        y: h - 12.0,
+                                    },
+                                    radiusX: if is_cur { 3.5 } else { 2.5 },
+                                    radiusY: if is_cur { 3.5 } else { 2.5 },
+                                };
+                                rt.FillEllipse(&ellipse, &db);
+                            }
                         }
                     }
                 }
