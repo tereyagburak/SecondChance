@@ -33,8 +33,8 @@ use ui_flyout::{
 };
 use ui_osd::{
     create_osd_window, hide_osd, is_revert_active, set_osd_theme, show_osd_audio_output,
-    show_osd_info, show_osd_preview, show_osd_revert, show_osd_shortcuts, show_osd_volume,
-    toggle_osd_shortcuts, SHORTCUTS_VISIBLE, WM_OSD_KEEP, WM_OSD_REVERT,
+    show_osd_info, show_osd_preview, show_osd_revert, show_osd_revert_custom, show_osd_shortcuts,
+    show_osd_volume, toggle_osd_shortcuts, SHORTCUTS_VISIBLE, WM_OSD_KEEP, WM_OSD_REVERT,
 };
 use ui_settings::{
     create_settings_window, get_settings_config, open_settings_window, WM_SETTINGS_CHANGED,
@@ -133,6 +133,7 @@ struct AppState {
     current_mode: DisplayMode,
     pending_mode: Option<DisplayMode>,
     previous_mode: Option<DisplayMode>,
+    previous_hz: Option<(String, u32, String)>,
     shift_mclick_prev: Option<DisplayMode>,
     auto_rule_prev: Option<DisplayMode>,
     auto_rule_active: bool,
@@ -239,10 +240,12 @@ fn apply_mode(st: &mut AppState, target: DisplayMode, allow_revert_prompt: bool)
             refresh_tray(st);
             if allow_revert_prompt && st.config.revert_enabled && target.is_single_screen() {
                 st.previous_mode = Some(prev);
+                st.previous_hz = None;
                 set_esc_hotkey(st, true);
                 show_osd_revert(target, st.config.revert_seconds);
             } else {
                 st.previous_mode = None;
+                st.previous_hz = None;
                 set_esc_hotkey(st, false);
                 show_osd_info(target.label(), target.subtitle());
             }
@@ -844,6 +847,7 @@ unsafe extern "system" fn main_wnd_proc(
             APP_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.previous_mode = None;
+                    st.previous_hz = None;
                     set_esc_hotkey(st, false);
                 }
             });
@@ -857,6 +861,12 @@ unsafe extern "system" fn main_wnd_proc(
                         let _ = set_topology(prev);
                         refresh_tray(st);
                         show_osd_info("Önceki moda dönüldü", prev.label());
+                    } else if let Some((dev, old_hz, name)) = st.previous_hz.take() {
+                        let _ = set_refresh_rate(&dev, old_hz);
+                        show_osd_info(
+                            format!("Önceki yenileme hızına dönüldü: {old_hz} Hz"),
+                            name,
+                        );
                     }
                 }
             });
@@ -896,17 +906,32 @@ unsafe extern "system" fn main_wnd_proc(
             let monitors = enumerate_monitors();
             if let Some(mon) = monitors.get(wparam.0) {
                 if mon.available_hz.len() > 1 {
+                    let old_hz = mon.refresh_hz;
                     let cur_pos = mon
                         .available_hz
                         .iter()
-                        .position(|&hz| hz == mon.refresh_hz)
+                        .position(|&hz| hz == old_hz)
                         .unwrap_or(0);
                     let next_hz = mon.available_hz[(cur_pos + 1) % mon.available_hz.len()];
                     match set_refresh_rate(&mon.device_name, next_hz) {
-                        Ok(hz) => show_osd_info(
-                            format!("Yenileme hızı: {hz} Hz"),
-                            format!("Monitör {} · {}", mon.index, mon.friendly_name),
-                        ),
+                        Ok(hz) => {
+                            APP_STATE.with(|cell| {
+                                if let Some(st) = cell.borrow_mut().as_mut() {
+                                    st.previous_mode = None;
+                                    st.previous_hz = Some((
+                                        mon.device_name.clone(),
+                                        old_hz,
+                                        format!("Monitör {} · {}", mon.index, mon.friendly_name),
+                                    ));
+                                    set_esc_hotkey(st, true);
+                                    show_osd_revert_custom(
+                                        format!("{hz} Hz etkinleştirildi"),
+                                        None,
+                                        st.config.revert_seconds,
+                                    );
+                                }
+                            });
+                        }
                         Err(e) => show_osd_info("Hz değiştirilemedi", e),
                     }
                 }
@@ -950,6 +975,12 @@ unsafe extern "system" fn main_wnd_proc(
                             let _ = set_topology(prev);
                             refresh_tray(st);
                             show_osd_info("Önceki moda dönüldü", prev.label());
+                        } else if let Some((dev, old_hz, name)) = st.previous_hz.take() {
+                            let _ = set_refresh_rate(&dev, old_hz);
+                            show_osd_info(
+                                format!("Önceki yenileme hızına dönüldü: {old_hz} Hz"),
+                                name,
+                            );
                         }
                     }
                 });
@@ -1085,6 +1116,7 @@ fn main() {
                 current_mode: get_current_topology(),
                 pending_mode: None,
                 previous_mode: None,
+                previous_hz: None,
                 shift_mclick_prev: None,
                 auto_rule_prev: None,
                 auto_rule_active: false,

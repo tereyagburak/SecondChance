@@ -1,6 +1,6 @@
 [package]
 name = "secondchance"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2021"
 description = "Windows 11 dual-monitor tray switcher with scroll mode cycling and middle-click primary display toggle"
 authors = ["SecondChance"]

@@ -58,7 +58,8 @@ pub enum OsdContent {
         total: usize,
     },
     RevertConfirm {
-        mode: DisplayMode,
+        title: String,
+        mode: Option<DisplayMode>,
         total_ms: u32,
         started_at: Instant,
     },
@@ -426,10 +427,15 @@ fn draw_output_icon(rt: &ID2D1HwndRenderTarget, x: f32, y: f32, accent: Rgba, so
 }
 
 pub fn show_osd_revert(mode: DisplayMode, seconds: u32) {
+    show_osd_revert_custom(format!("{} etkinleştirildi", mode.label()), Some(mode), seconds);
+}
+
+pub fn show_osd_revert_custom(title: String, mode: Option<DisplayMode>, seconds: u32) {
     OSD_STATE.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             SHORTCUTS_VISIBLE.store(false, Ordering::Relaxed);
             st.content = Some(OsdContent::RevertConfirm {
+                title,
                 mode,
                 total_ms: seconds.max(1) * 1000,
                 started_at: Instant::now(),
@@ -907,6 +913,7 @@ fn paint_osd(st: &mut OsdState) {
                     }
                 }
                 OsdContent::RevertConfirm {
+                    title,
                     mode,
                     total_ms,
                     started_at,
@@ -916,20 +923,32 @@ fn paint_osd(st: &mut OsdState) {
                     let frac = (remain_ms as f32 / total_ms.max(1) as f32).clamp(0.0, 1.0);
                     let secs_left = (remain_ms as f32 / 1000.0).ceil() as u32;
 
-                    draw_mode_glyph(
-                        &rt,
-                        mode,
-                        16.0,
-                        14.0,
-                        42.0,
-                        36.0,
-                        pal.accent,
-                        pal.text_secondary,
-                        pal.accent_soft,
-                    );
+                    if let Some(m) = mode {
+                        draw_mode_glyph(
+                            &rt,
+                            m,
+                            16.0,
+                            14.0,
+                            42.0,
+                            36.0,
+                            pal.accent,
+                            pal.text_secondary,
+                            pal.accent_soft,
+                        );
+                    } else {
+                        draw_action_icon(
+                            &rt,
+                            ChordAction::CyclePrimary,
+                            24.0,
+                            22.0,
+                            pal.accent,
+                            pal.text_secondary,
+                            pal.accent_soft,
+                        );
+                    }
                     draw_text(
                         &rt,
-                        &format!("{} etkinleştirildi", mode.label()),
+                        &title,
                         &st.d2d.font_body_semi,
                         D2D_RECT_F {
                             left: 68.0,
