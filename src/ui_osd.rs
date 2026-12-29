@@ -282,24 +282,25 @@ fn position_near_cursor(st: &mut OsdState, logical_w: f32, logical_h: f32, ancho
                 bottom: 1080,
             }
         };
-        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            mi.rcWork
-        } else {
-            bounds
-        };
 
         let pad = (8.0 * scale) as i32;
-        let mut x = anchor.x - w / 2;
-        let mut y = (anchor.y - h - (14.0 * scale) as i32).min(work.bottom - h - pad);
+        let gap_x = (18.0 * scale) as i32;
+        // Place to the right of the cursor so taskbar thumbnail previews (above the icon) never cover it
+        let mut x = anchor.x + gap_x;
+        if x + w > bounds.right - pad {
+            // Flip to the left of the cursor near the right edge of the screen
+            x = anchor.x - w - gap_x;
+        }
+        let mut y = anchor.y - h / 2;
 
         if x < bounds.left + pad {
             x = bounds.left + pad;
         }
-        if x + w > bounds.right - pad {
-            x = bounds.right - w - pad;
-        }
         if y < bounds.top + pad {
-            y = anchor.y + (18.0 * scale) as i32;
+            y = bounds.top + pad;
+        }
+        if y + h > bounds.bottom - pad {
+            y = bounds.bottom - h - pad;
         }
 
         let is_vis = IsWindowVisible(st.hwnd).as_bool();

@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowLongW, GetWindowPlacement, GetWindowTextW,
     GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetLayeredWindowAttributes,
     SetWindowLongW, SetWindowPos, ShowWindow, WindowFromPoint, GWL_EXSTYLE, HWND_NOTOPMOST,
-    HWND_TOPMOST, LWA_ALPHA, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE,
+    HWND_TOPMOST, LWA_ALPHA, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_CLOSE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST,
 };
