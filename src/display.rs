@@ -418,14 +418,13 @@ pub fn cycle_primary_display() -> Result<MonitorInfo, String> {
     set_primary_display(&next.device_name)
 }
 
-pub fn move_foreground_window_to_next_monitor() -> Result<String, String> {
+pub fn move_window_to_next_monitor(hwnd: HWND) -> Result<String, String> {
     let monitors = enumerate_monitors();
     if monitors.len() < 2 {
         return Err("Pencere taşımak için en az 2 aktif monitör gerekli.".to_string());
     }
 
     unsafe {
-        let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
             return Err("Taşınacak aktif pencere bulunamadı.".to_string());
         }
@@ -491,6 +490,11 @@ pub fn move_foreground_window_to_next_monitor() -> Result<String, String> {
 
         Ok(format!("Monitör {} · {}", target.index, target.friendly_name))
     }
+}
+
+pub fn move_foreground_window_to_next_monitor() -> Result<String, String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    move_window_to_next_monitor(hwnd)
 }
 
 pub fn list_running_process_names() -> HashSet<String> {

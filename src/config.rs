@@ -260,6 +260,7 @@ pub struct AppConfig {
     pub revert_enabled: bool,
     pub revert_seconds: u32,
     pub taskbar_volume_enabled: bool,
+    pub taskbar_menu_enabled: bool,
     pub volume_step_pct: u32,
     pub theme: ThemeMode,
     pub hotkeys_enabled: bool,
@@ -280,6 +281,7 @@ impl Default for AppConfig {
             revert_enabled: true,
             revert_seconds: 10,
             taskbar_volume_enabled: true,
+            taskbar_menu_enabled: true,
             volume_step_pct: 5,
             theme: ThemeMode::System,
             // Leader key prevents global conflicts, kept toggleable in Settings
