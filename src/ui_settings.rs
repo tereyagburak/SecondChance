@@ -156,23 +156,30 @@ pub fn create_settings_window(main_hwnd: HWND, config: AppConfig) -> HWND {
 }
 
 pub fn open_settings_window(config: AppConfig) {
-    SETTINGS_STATE.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.config = config;
-            st.autostart = is_autostart_enabled();
-            st.status_msg = None;
-            st.capturing = None;
-            st.capturing_leader = false;
-            st.picking_app = false;
-            let pal = Palette::for_theme(st.config.theme);
-            apply_win11_backdrop(st.hwnd, pal.is_dark, true);
-            unsafe {
-                let _ = ShowWindow(st.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(st.hwnd);
-                let _ = InvalidateRect(st.hwnd, None, false);
+    let hwnd = SETTINGS_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.config = config;
+                st.autostart = is_autostart_enabled();
+                st.status_msg = None;
+                st.capturing = None;
+                st.capturing_leader = false;
+                st.picking_app = false;
+                let pal = Palette::for_theme(st.config.theme);
+                apply_win11_backdrop(st.hwnd, pal.is_dark, true);
+                return Some(st.hwnd);
             }
         }
+        None
     });
+    // Release RefCell borrow before ShowWindow because Windows dispatches WM_SIZE/WM_PAINT synchronously
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
 }
 
 pub fn get_settings_config() -> Option<AppConfig> {
@@ -1171,37 +1178,43 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_SIZE => {
             SETTINGS_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    let scale = dpi_scale(hwnd);
-                    let mut rc = windows::Win32::Foundation::RECT::default();
-                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-                    let h = (rc.bottom - rc.top).max(1) as f32 / scale;
-                    let max_scroll = (st.content_h - h).max(0.0);
-                    st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        let scale = dpi_scale(hwnd);
+                        let mut rc = windows::Win32::Foundation::RECT::default();
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+                        let h = (rc.bottom - rc.top).max(1) as f32 / scale;
+                        let max_scroll = (st.content_h - h).max(0.0);
+                        st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
+                    }
                 }
             });
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32;
             SETTINGS_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    let scale = dpi_scale(hwnd);
-                    let mut rc = windows::Win32::Foundation::RECT::default();
-                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-                    let h = (rc.bottom - rc.top).max(1) as f32 / scale;
-                    let max_scroll = (st.content_h - h).max(0.0);
-                    st.scroll_y = (st.scroll_y - delta * 0.35).clamp(0.0, max_scroll);
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        let scale = dpi_scale(hwnd);
+                        let mut rc = windows::Win32::Foundation::RECT::default();
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+                        let h = (rc.bottom - rc.top).max(1) as f32 / scale;
+                        let max_scroll = (st.content_h - h).max(0.0);
+                        st.scroll_y = (st.scroll_y - delta * 0.35).clamp(0.0, max_scroll);
+                    }
                 }
             });
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_PAINT => {
             SETTINGS_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    paint_settings(st);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        paint_settings(st);
+                    }
                 }
             });
             let _ = ValidateRect(hwnd, None);
