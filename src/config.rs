@@ -218,6 +218,39 @@ pub struct AppRule {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderPreset {
+    WinBackspace,
+    AltGrRightShift,
+    CtrlSpace,
+    Custom,
+}
+
+impl LeaderPreset {
+    pub const ALL: [LeaderPreset; 4] = [
+        LeaderPreset::WinBackspace,
+        LeaderPreset::AltGrRightShift,
+        LeaderPreset::CtrlSpace,
+        LeaderPreset::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LeaderPreset::WinBackspace => "Win + Bksp",
+            LeaderPreset::AltGrRightShift => "AltGr + RShift",
+            LeaderPreset::CtrlSpace => "Ctrl + Space",
+            LeaderPreset::Custom => "Özel",
+        }
+    }
+}
+
+// Modifier bitmask for custom leader chord: Win (8), Ctrl (2), Alt (1), Shift (4)
+pub const LEADER_MOD_ALT: u32 = 0x0001;
+pub const LEADER_MOD_CTRL: u32 = 0x0002;
+pub const LEADER_MOD_SHIFT: u32 = 0x0004;
+pub const LEADER_MOD_WIN: u32 = 0x0008;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -228,6 +261,9 @@ pub struct AppConfig {
     pub revert_seconds: u32,
     pub theme: ThemeMode,
     pub hotkeys_enabled: bool,
+    pub leader_preset: LeaderPreset,
+    pub custom_leader_mod: u32,
+    pub custom_leader_vk: u32,
     pub chords: ChordBindings,
     pub app_rules_enabled: bool,
     pub app_rules: Vec<AppRule>,
@@ -242,11 +278,50 @@ impl Default for AppConfig {
             revert_enabled: true,
             revert_seconds: 10,
             theme: ThemeMode::System,
-            // Leader key (Win + Backspace) prevents global conflicts, kept toggleable in Settings
+            // Leader key prevents global conflicts, kept toggleable in Settings
             hotkeys_enabled: true,
+            leader_preset: LeaderPreset::WinBackspace,
+            custom_leader_mod: LEADER_MOD_CTRL | LEADER_MOD_SHIFT,
+            custom_leader_vk: 0x20, // Space
             chords: ChordBindings::default(),
             app_rules_enabled: true,
             app_rules: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn leader_label(&self) -> String {
+        match self.leader_preset {
+            LeaderPreset::WinBackspace => "Win + Backspace".to_string(),
+            LeaderPreset::AltGrRightShift => "AltGr + Right Shift".to_string(),
+            LeaderPreset::CtrlSpace => "Ctrl + Space".to_string(),
+            LeaderPreset::Custom => {
+                let mut parts = Vec::new();
+                if self.custom_leader_mod & LEADER_MOD_WIN != 0 {
+                    parts.push("Win".to_string());
+                }
+                if self.custom_leader_mod & LEADER_MOD_CTRL != 0 {
+                    parts.push("Ctrl".to_string());
+                }
+                if self.custom_leader_mod & LEADER_MOD_ALT != 0 {
+                    parts.push("Alt".to_string());
+                }
+                if self.custom_leader_mod & LEADER_MOD_SHIFT != 0 {
+                    parts.push("Shift".to_string());
+                }
+                parts.push(format_vk_label(self.custom_leader_vk));
+                parts.join(" + ")
+            }
+        }
+    }
+
+    pub fn leader_short_label(&self) -> String {
+        match self.leader_preset {
+            LeaderPreset::WinBackspace => "Win+Bksp".to_string(),
+            LeaderPreset::AltGrRightShift => "AltGr+RShift".to_string(),
+            LeaderPreset::CtrlSpace => "Ctrl+Space".to_string(),
+            LeaderPreset::Custom => self.leader_label().replace(" + ", "+"),
         }
     }
 }

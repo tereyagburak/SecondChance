@@ -1,6 +1,7 @@
 use crate::config::{
     format_vk_label, is_autostart_enabled, set_autostart_enabled, AppConfig, AppRule, ChordAction,
-    DisplayMode, ThemeMode,
+    DisplayMode, LeaderPreset, ThemeMode, LEADER_MOD_ALT, LEADER_MOD_CTRL, LEADER_MOD_SHIFT,
+    LEADER_MOD_WIN,
 };
 use crate::d2d::{brush, draw_text, draw_toggle, hit, rrect, D2dContext};
 use crate::display::list_visible_app_exes;
@@ -15,8 +16,8 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, PostMessageW, RegisterClassW, SetCursor,
@@ -50,6 +51,8 @@ enum SettingsAction {
     ToggleAutostart,
     SetTheme(ThemeMode),
     ToggleHotkeys,
+    SetLeaderPreset(LeaderPreset),
+    CaptureCustomLeader,
     CaptureChord(ChordAction),
     ResetChords,
     ToggleRulesEnabled,
@@ -72,6 +75,7 @@ struct SettingsState {
     hover_idx: Option<usize>,
     status_msg: Option<String>,
     capturing: Option<ChordAction>,
+    capturing_leader: bool,
     picking_app: bool,
     running_apps: Vec<String>,
 }
@@ -126,6 +130,7 @@ pub fn create_settings_window(main_hwnd: HWND, config: AppConfig) -> HWND {
                 hover_idx: None,
                 status_msg: None,
                 capturing: None,
+                capturing_leader: false,
                 picking_app: false,
                 running_apps: Vec::new(),
             });
@@ -142,6 +147,7 @@ pub fn open_settings_window(config: AppConfig) {
             st.autostart = is_autostart_enabled();
             st.status_msg = None;
             st.capturing = None;
+            st.capturing_leader = false;
             st.picking_app = false;
             let pal = Palette::for_theme(st.config.theme);
             apply_win11_backdrop(st.hwnd, pal.is_dark, true);
@@ -558,52 +564,110 @@ fn paint_settings(st: &mut SettingsState) {
                     left: pad,
                     top: y,
                     right: w - pad,
-                    bottom: y + 48.0,
+                    bottom: y + 40.0,
                 };
                 draw_row_card(&rt, hk_rc.left, hk_rc.top, hk_rc.right, hk_rc.bottom, st.hover_idx == Some(zi), &pal);
                 draw_text(
                     &rt,
-                    "Win + Backspace komut modu",
+                    "Komut modu kısayolları",
                     &st.d2d.font_body_semi,
                     D2D_RECT_F {
                         left: hk_rc.left + 14.0,
-                        top: hk_rc.top + 6.0,
+                        top: hk_rc.top,
                         right: hk_rc.right - 70.0,
-                        bottom: hk_rc.top + 26.0,
+                        bottom: hk_rc.bottom,
                     },
                     pal.text_primary,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                 );
-                draw_text(
-                    &rt,
-                    "Bütün kısayollar Win + Backspace ile başlar (diğer uygulamalarla çakışmaz)",
-                    &st.d2d.font_caption,
-                    D2D_RECT_F {
-                        left: hk_rc.left + 14.0,
-                        top: hk_rc.top + 24.0,
-                        right: hk_rc.right - 70.0,
-                        bottom: hk_rc.top + 42.0,
-                    },
-                    pal.text_secondary,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                );
-                draw_toggle(&rt, hk_rc.right - 54.0, hk_rc.top + 14.0, st.config.hotkeys_enabled, pal.accent, pal.accent_text, pal.text_secondary, pal.text_secondary);
+                draw_toggle(&rt, hk_rc.right - 54.0, hk_rc.top + 10.0, st.config.hotkeys_enabled, pal.accent, pal.accent_text, pal.text_secondary, pal.text_secondary);
                 st.zones.push(Zone {
                     rect: hk_rc,
                     action: SettingsAction::ToggleHotkeys,
                 });
                 zi += 1;
-                y += 58.0;
+                y += 46.0;
 
-                draw_section_label(&rt, &st.d2d, "Tuşu değiştirmek için sağdaki kutuya tıklayın (Esc: iptal)", y, w, &pal);
-                y += 22.0;
+                // Leader prefix preset selector
+                let lp_rc = D2D_RECT_F {
+                    left: pad,
+                    top: y,
+                    right: w - pad,
+                    bottom: y + 42.0,
+                };
+                draw_row_card(&rt, lp_rc.left, lp_rc.top, lp_rc.right, lp_rc.bottom, false, &pal);
+                draw_text(
+                    &rt,
+                    "Ana önek",
+                    &st.d2d.font_body,
+                    D2D_RECT_F {
+                        left: lp_rc.left + 14.0,
+                        top: lp_rc.top,
+                        right: lp_rc.left + 100.0,
+                        bottom: lp_rc.bottom,
+                    },
+                    pal.text_primary,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+                let lgap = 5.0;
+                let lw = 96.0;
+                let mut lx = lp_rc.right - 10.0 - (LeaderPreset::ALL.len() as f32 * lw + (LeaderPreset::ALL.len() - 1) as f32 * lgap);
+                for preset in LeaderPreset::ALL {
+                    let crc = D2D_RECT_F {
+                        left: lx,
+                        top: lp_rc.top + 7.0,
+                        right: lx + lw,
+                        bottom: lp_rc.bottom - 7.0,
+                    };
+                    let active = st.config.leader_preset == preset;
+                    let is_cap_leader = st.capturing_leader && preset == LeaderPreset::Custom;
+                    let bg = if active || is_cap_leader {
+                        pal.accent
+                    } else if st.hover_idx == Some(zi) {
+                        pal.surface_hover
+                    } else {
+                        pal.surface_active.with_alpha(0.35)
+                    };
+                    if let Some(b) = brush(&rt, bg) {
+                        rt.FillRoundedRectangle(&rrect(crc.left, crc.top, crc.right, crc.bottom, 5.0), &b);
+                    }
+                    let text = if is_cap_leader {
+                        "Tuşa basın...".to_string()
+                    } else {
+                        preset.label().to_string()
+                    };
+                    draw_text(
+                        &rt,
+                        &text,
+                        &st.d2d.font_caption,
+                        crc,
+                        if active || is_cap_leader { pal.accent_text } else { pal.text_primary },
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                    st.zones.push(Zone {
+                        rect: crc,
+                        action: if preset == LeaderPreset::Custom {
+                            SettingsAction::CaptureCustomLeader
+                        } else {
+                            SettingsAction::SetLeaderPreset(preset)
+                        },
+                    });
+                    zi += 1;
+                    lx += lw + lgap;
+                }
+                y += 48.0;
+
+                let prefix_short = st.config.leader_short_label();
+                let header_hint = format!("Aktif önek: {} · Değiştirmek için sağdaki kutuya tıklayın", st.config.leader_label());
+                draw_section_label(&rt, &st.d2d, &header_hint, y, w, &pal);
+                y += 20.0;
 
                 for action in ChordAction::ALL {
                     let rc = D2D_RECT_F {
                         left: pad,
                         top: y,
                         right: w - pad,
-                        bottom: y + 36.0,
+                        bottom: y + 34.0,
                     };
                     draw_row_card(&rt, rc.left, rc.top, rc.right, rc.bottom, false, &pal);
                     draw_text(
@@ -613,7 +677,7 @@ fn paint_settings(st: &mut SettingsState) {
                         D2D_RECT_F {
                             left: rc.left + 14.0,
                             top: rc.top,
-                            right: rc.right - 190.0,
+                            right: rc.right - 210.0,
                             bottom: rc.bottom,
                         },
                         if st.config.hotkeys_enabled { pal.text_primary } else { pal.text_secondary },
@@ -622,12 +686,12 @@ fn paint_settings(st: &mut SettingsState) {
 
                     draw_text(
                         &rt,
-                        "Win+Bksp +",
+                        &format!("{prefix_short} +"),
                         &st.d2d.font_caption,
                         D2D_RECT_F {
-                            left: rc.right - 195.0,
+                            left: rc.right - 215.0,
                             top: rc.top,
-                            right: rc.right - 108.0,
+                            right: rc.right - 102.0,
                             bottom: rc.bottom,
                         },
                         pal.text_secondary,
@@ -635,10 +699,10 @@ fn paint_settings(st: &mut SettingsState) {
                     );
 
                     let key_rc = D2D_RECT_F {
-                        left: rc.right - 102.0,
-                        top: rc.top + 6.0,
-                        right: rc.right - 10.0,
-                        bottom: rc.bottom - 6.0,
+                        left: rc.right - 96.0,
+                        top: rc.top + 5.0,
+                        right: rc.right - 8.0,
+                        bottom: rc.bottom - 5.0,
                     };
                     let is_cap = st.capturing == Some(action);
                     let kbg = if is_cap {
@@ -669,14 +733,14 @@ fn paint_settings(st: &mut SettingsState) {
                         action: SettingsAction::CaptureChord(action),
                     });
                     zi += 1;
-                    y += 40.0;
+                    y += 38.0;
                 }
 
                 let reset_rc = D2D_RECT_F {
                     left: w - pad - 150.0,
-                    top: y + 8.0,
+                    top: y + 6.0,
                     right: w - pad,
-                    bottom: y + 38.0,
+                    bottom: y + 34.0,
                 };
                 draw_row_card(&rt, reset_rc.left, reset_rc.top, reset_rc.right, reset_rc.bottom, st.hover_idx == Some(zi), &pal);
                 draw_text(&rt, "Varsayılanlara dön", &st.d2d.font_caption, reset_rc, pal.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1003,7 +1067,24 @@ unsafe extern "system" fn settings_wnd_proc(
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     if let Some(z) = st.zones.iter().find(|z| hit(px, py, z.rect)).cloned() {
                         st.capturing = None;
+                        st.capturing_leader = false;
                         match z.action {
+                            SettingsAction::SetLeaderPreset(preset) => {
+                                st.config.leader_preset = preset;
+                                st.config.save();
+                                st.status_msg = Some(format!(
+                                    "Ana önek güncellendi: {}",
+                                    st.config.leader_label()
+                                ));
+                                notify_main = Some(st.main_hwnd);
+                            }
+                            SettingsAction::CaptureCustomLeader => {
+                                st.capturing_leader = true;
+                                st.status_msg = Some(
+                                    "Özel önek için değiştirici + tuş basın (Esc: iptal)."
+                                        .to_string(),
+                                );
+                            }
                             SettingsAction::SwitchTab(t) => {
                                 st.tab = t;
                                 st.picking_app = false;
@@ -1141,7 +1222,47 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut notify_main = None;
             SETTINGS_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
-                    if let Some(action) = st.capturing {
+                    if st.capturing_leader {
+                        if vk == VK_ESCAPE.0 {
+                            st.capturing_leader = false;
+                            st.status_msg = None;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        } else if !is_modifier_vk(vk) {
+                            let mut mods = 0u32;
+                            if (GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                                || (GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+                            {
+                                mods |= LEADER_MOD_WIN;
+                            }
+                            if (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                                mods |= LEADER_MOD_CTRL;
+                            }
+                            if (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 {
+                                mods |= LEADER_MOD_ALT;
+                            }
+                            if (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
+                                mods |= LEADER_MOD_SHIFT;
+                            }
+                            if mods == 0 {
+                                st.status_msg = Some(
+                                    "Lütfen Ctrl, Alt, Shift veya Win ile birlikte bir tuşa basın."
+                                        .to_string(),
+                                );
+                            } else {
+                                st.config.leader_preset = LeaderPreset::Custom;
+                                st.config.custom_leader_mod = mods;
+                                st.config.custom_leader_vk = vk as u32;
+                                st.config.save();
+                                st.capturing_leader = false;
+                                st.status_msg = Some(format!(
+                                    "Özel önek kaydedildi: {}",
+                                    st.config.leader_label()
+                                ));
+                                notify_main = Some(st.main_hwnd);
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    } else if let Some(action) = st.capturing {
                         if vk == VK_ESCAPE.0 {
                             st.capturing = None;
                             st.status_msg = None;
@@ -1151,8 +1272,9 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.config.save();
                             st.capturing = None;
                             st.status_msg = Some(format!(
-                                "{}: Win + Backspace + {}",
+                                "{}: {} + {}",
                                 action.short_label(),
+                                st.config.leader_short_label(),
                                 format_vk_label(vk as u32)
                             ));
                             notify_main = Some(st.main_hwnd);
@@ -1177,6 +1299,7 @@ unsafe extern "system" fn settings_wnd_proc(
             SETTINGS_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.capturing = None;
+                    st.capturing_leader = false;
                     st.picking_app = false;
                 }
             });

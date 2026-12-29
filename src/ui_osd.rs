@@ -2,6 +2,7 @@ use crate::config::{format_vk_label, ChordAction, ChordBindings, DisplayMode, Th
 use crate::d2d::{brush, draw_mode_glyph, draw_text, hit, rrect, D2dContext};
 use crate::theme::{apply_win11_backdrop, dpi_scale, Palette, Rgba};
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -16,12 +17,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, KillTimer, LoadCursorW, PostMessageW,
-    RegisterClassW, SetCursor, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
-    WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, IsWindowVisible, KillTimer, LoadCursorW,
+    PostMessageW, RegisterClassW, SetCursor, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW,
+    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+pub static SHORTCUTS_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 pub const WM_OSD_KEEP: u32 = WM_APP + 20;
 pub const WM_OSD_REVERT: u32 = WM_APP + 21;
@@ -39,11 +42,9 @@ pub enum OsdContent {
         title: String,
         subtitle: String,
     },
-    ChordArmed {
-        shortcuts_key: String,
-    },
     Shortcuts {
         chords: ChordBindings,
+        leader_label: String,
     },
     RevertConfirm {
         mode: DisplayMode,
@@ -61,6 +62,7 @@ struct OsdState {
     keep_rect: D2D_RECT_F,
     revert_rect: D2D_RECT_F,
     hover_btn: u8,
+    last_size: (i32, i32),
 }
 
 thread_local! {
@@ -111,6 +113,7 @@ pub fn create_osd_window(main_hwnd: HWND, theme: ThemeMode) -> HWND {
                 keep_rect: D2D_RECT_F::default(),
                 revert_rect: D2D_RECT_F::default(),
                 hover_btn: 0,
+                last_size: (0, 0),
             });
         });
 
@@ -131,11 +134,17 @@ pub fn set_osd_theme(theme: ThemeMode) {
     });
 }
 
-fn position_bottom_center(hwnd: HWND, logical_w: f32, logical_h: f32) {
+fn position_bottom_center(st: &mut OsdState, logical_w: f32, logical_h: f32) {
     unsafe {
-        let scale = dpi_scale(hwnd);
+        let scale = dpi_scale(st.hwnd);
         let w = (logical_w * scale) as i32;
         let h = (logical_h * scale) as i32;
+
+        // Avoid SetWindowPos when already visible at the same size to prevent Acrylic flicker
+        if IsWindowVisible(st.hwnd).as_bool() && st.last_size == (w, h) {
+            return;
+        }
+        st.last_size = (w, h);
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -159,7 +168,7 @@ fn position_bottom_center(hwnd: HWND, logical_w: f32, logical_h: f32) {
         let y = work.bottom - h - (28.0 * scale) as i32;
 
         let _ = SetWindowPos(
-            hwnd,
+            st.hwnd,
             HWND_TOPMOST,
             x,
             y,
@@ -173,9 +182,10 @@ fn position_bottom_center(hwnd: HWND, logical_w: f32, logical_h: f32) {
 pub fn show_osd_preview(mode: DisplayMode, enabled: Vec<DisplayMode>, debounce_ms: u32) {
     OSD_STATE.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
+            SHORTCUTS_VISIBLE.store(false, Ordering::Relaxed);
             st.content = Some(OsdContent::Preview { mode, enabled });
             st.hover_btn = 0;
-            position_bottom_center(st.hwnd, 320.0, 82.0);
+            position_bottom_center(st, 320.0, 82.0);
             unsafe {
                 let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
                 let hold = debounce_ms.max(700) + 600;
@@ -189,12 +199,13 @@ pub fn show_osd_preview(mode: DisplayMode, enabled: Vec<DisplayMode>, debounce_m
 pub fn show_osd_info(title: impl Into<String>, subtitle: impl Into<String>) {
     OSD_STATE.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
+            SHORTCUTS_VISIBLE.store(false, Ordering::Relaxed);
             st.content = Some(OsdContent::Info {
                 title: title.into(),
                 subtitle: subtitle.into(),
             });
             st.hover_btn = 0;
-            position_bottom_center(st.hwnd, 420.0, 84.0);
+            position_bottom_center(st, 420.0, 84.0);
             unsafe {
                 let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
                 let _ = SetTimer(st.hwnd, TIMER_HIDE, 2400, None);
@@ -204,56 +215,57 @@ pub fn show_osd_info(title: impl Into<String>, subtitle: impl Into<String>) {
     });
 }
 
-pub fn show_osd_chord_armed(shortcuts_vk: u32) {
+pub fn show_osd_shortcuts(chords: ChordBindings, leader_label: String, timeout_ms: u32) {
     OSD_STATE.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
-            st.content = Some(OsdContent::ChordArmed {
-                shortcuts_key: format_vk_label(shortcuts_vk),
+            let already_same = matches!(
+                &st.content,
+                Some(OsdContent::Shortcuts { leader_label: l, .. }) if *l == leader_label
+            ) && unsafe { IsWindowVisible(st.hwnd).as_bool() };
+
+            st.content = Some(OsdContent::Shortcuts {
+                chords,
+                leader_label,
             });
+            SHORTCUTS_VISIBLE.store(true, Ordering::Relaxed);
             st.hover_btn = 0;
-            position_bottom_center(st.hwnd, 350.0, 56.0);
+            position_bottom_center(st, 456.0, 296.0);
             unsafe {
                 let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
-                let _ = SetTimer(st.hwnd, TIMER_HIDE, 4000, None);
-                let _ = InvalidateRect(st.hwnd, None, false);
+                let _ = SetTimer(st.hwnd, TIMER_HIDE, timeout_ms, None);
+                if !already_same {
+                    let _ = InvalidateRect(st.hwnd, None, false);
+                }
             }
         }
     });
 }
 
-pub fn toggle_osd_shortcuts(chords: ChordBindings) {
-    OSD_STATE.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            if matches!(st.content, Some(OsdContent::Shortcuts { .. })) {
-                unsafe {
-                    let _ = KillTimer(st.hwnd, TIMER_HIDE);
-                    let _ = ShowWindow(st.hwnd, SW_HIDE);
-                }
-                st.content = None;
-                return;
-            }
-            st.content = Some(OsdContent::Shortcuts { chords });
-            st.hover_btn = 0;
-            position_bottom_center(st.hwnd, 440.0, 290.0);
-            unsafe {
-                let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
-                let _ = SetTimer(st.hwnd, TIMER_HIDE, 6500, None);
-                let _ = InvalidateRect(st.hwnd, None, false);
-            }
-        }
+pub fn toggle_osd_shortcuts(chords: ChordBindings, leader_label: String) {
+    let is_showing = OSD_STATE.with(|cell| {
+        matches!(
+            cell.borrow().as_ref().and_then(|s| s.content.as_ref()),
+            Some(OsdContent::Shortcuts { .. })
+        )
     });
+    if is_showing {
+        hide_osd();
+    } else {
+        show_osd_shortcuts(chords, leader_label, 8000);
+    }
 }
 
 pub fn show_osd_revert(mode: DisplayMode, seconds: u32) {
     OSD_STATE.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
+            SHORTCUTS_VISIBLE.store(false, Ordering::Relaxed);
             st.content = Some(OsdContent::RevertConfirm {
                 mode,
                 total_ms: seconds.max(1) * 1000,
                 started_at: Instant::now(),
             });
             st.hover_btn = 0;
-            position_bottom_center(st.hwnd, 396.0, 102.0);
+            position_bottom_center(st, 396.0, 102.0);
             unsafe {
                 let _ = KillTimer(st.hwnd, TIMER_HIDE);
                 let _ = SetTimer(st.hwnd, TIMER_REVERT_SMOOTH, 50, None);
@@ -264,6 +276,7 @@ pub fn show_osd_revert(mode: DisplayMode, seconds: u32) {
 }
 
 pub fn hide_osd() {
+    SHORTCUTS_VISIBLE.store(false, Ordering::Relaxed);
     OSD_STATE.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             unsafe {
@@ -272,6 +285,7 @@ pub fn hide_osd() {
                 let _ = ShowWindow(st.hwnd, SW_HIDE);
             }
             st.content = None;
+            st.last_size = (0, 0);
         }
     });
 }
@@ -367,9 +381,14 @@ fn paint_osd(st: &mut OsdState) {
     };
 
     unsafe {
+        let bg_tint = if matches!(st.content, Some(OsdContent::Shortcuts { .. })) {
+            pal.tint.with_alpha(0.50)
+        } else {
+            pal.tint
+        };
         rt.SetDpi(96.0 * scale, 96.0 * scale);
         rt.BeginDraw();
-        rt.Clear(Some(&pal.tint.to_d2d()));
+        rt.Clear(Some(&bg_tint.to_d2d()));
 
         let size = rt.GetSize();
         let w = size.width;
@@ -472,44 +491,10 @@ fn paint_osd(st: &mut OsdState) {
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                     );
                 }
-                OsdContent::ChordArmed { shortcuts_key } => {
-                    draw_action_icon(
-                        &rt,
-                        ChordAction::ShowShortcuts,
-                        16.0,
-                        18.0,
-                        pal.accent,
-                        pal.text_secondary,
-                        pal.accent_soft,
-                    );
-                    draw_text(
-                        &rt,
-                        "Win + Backspace aktif",
-                        &st.d2d.font_body_semi,
-                        D2D_RECT_F {
-                            left: 46.0,
-                            top: 0.0,
-                            right: 215.0,
-                            bottom: h,
-                        },
-                        pal.text_primary,
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
-                    );
-                    draw_text(
-                        &rt,
-                        &format!("{shortcuts_key} kısayollar · Esc iptal"),
-                        &st.d2d.font_caption,
-                        D2D_RECT_F {
-                            left: 205.0,
-                            top: 0.0,
-                            right: w - 16.0,
-                            bottom: h,
-                        },
-                        pal.accent,
-                        DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    );
-                }
-                OsdContent::Shortcuts { chords } => {
+                OsdContent::Shortcuts {
+                    chords,
+                    leader_label,
+                } => {
                     draw_text(
                         &rt,
                         "SecondChance Kısayolları",
@@ -517,7 +502,7 @@ fn paint_osd(st: &mut OsdState) {
                         D2D_RECT_F {
                             left: 16.0,
                             top: 12.0,
-                            right: 260.0,
+                            right: 240.0,
                             bottom: 34.0,
                         },
                         pal.text_primary,
@@ -525,10 +510,10 @@ fn paint_osd(st: &mut OsdState) {
                     );
                     draw_text(
                         &rt,
-                        "Ön tuş: Win + Backspace",
+                        &format!("{leader_label} · Esc: kapat"),
                         &st.d2d.font_caption,
                         D2D_RECT_F {
-                            left: w - 180.0,
+                            left: w - 220.0,
                             top: 12.0,
                             right: w - 16.0,
                             bottom: 34.0,
@@ -561,7 +546,7 @@ fn paint_osd(st: &mut OsdState) {
                             right: x + col_w,
                             bottom: y + 36.0,
                         };
-                        if let Some(cb) = brush(&rt, pal.surface) {
+                        if let Some(cb) = brush(&rt, pal.surface.with_alpha(0.55)) {
                             rt.FillRoundedRectangle(
                                 &rrect(card.left, card.top, card.right, card.bottom, 6.0),
                                 &cb,
@@ -792,7 +777,9 @@ unsafe extern "system" fn osd_wnd_proc(
                         TIMER_HIDE => {
                             let _ = KillTimer(hwnd, TIMER_HIDE);
                             let _ = ShowWindow(hwnd, SW_HIDE);
+                            SHORTCUTS_VISIBLE.store(false, Ordering::Relaxed);
                             st.content = None;
+                            st.last_size = (0, 0);
                         }
                         TIMER_REVERT_SMOOTH => {
                             if let Some(OsdContent::RevertConfirm {

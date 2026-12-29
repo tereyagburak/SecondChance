@@ -9,7 +9,10 @@ mod ui_flyout;
 mod ui_osd;
 mod ui_settings;
 
-use config::{is_autostart_enabled, set_autostart_enabled, AppConfig, ChordAction, DisplayMode};
+use config::{
+    is_autostart_enabled, set_autostart_enabled, AppConfig, ChordAction, DisplayMode,
+    LeaderPreset, LEADER_MOD_ALT, LEADER_MOD_CTRL, LEADER_MOD_SHIFT, LEADER_MOD_WIN,
+};
 use display::{
     cycle_primary_display, enumerate_monitors, get_current_topology,
     list_running_process_names, move_foreground_window_to_next_monitor, set_primary_display,
@@ -26,8 +29,8 @@ use ui_flyout::{
     WM_FLYOUT_EXIT, WM_FLYOUT_OPEN_SETTINGS, WM_FLYOUT_SET_MODE, WM_FLYOUT_SET_PRIMARY,
 };
 use ui_osd::{
-    create_osd_window, hide_osd, is_revert_active, set_osd_theme, show_osd_chord_armed,
-    show_osd_info, show_osd_preview, show_osd_revert, toggle_osd_shortcuts, WM_OSD_KEEP,
+    create_osd_window, hide_osd, is_revert_active, set_osd_theme, show_osd_info, show_osd_preview,
+    show_osd_revert, show_osd_shortcuts, toggle_osd_shortcuts, SHORTCUTS_VISIBLE, WM_OSD_KEEP,
     WM_OSD_REVERT,
 };
 use ui_settings::{
@@ -47,7 +50,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
     INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_BACK,
     VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
@@ -92,6 +95,23 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
 static CHORD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CHORD_ARMED_AT_MS: AtomicU64 = AtomicU64::new(0);
+// 0 = Win+Backspace, 1 = AltGr+RShift, 2 = Ctrl+Space, 3 = Custom
+static LEADER_PRESET_ID: AtomicU32 = AtomicU32::new(0);
+static CUSTOM_LEADER_MOD: AtomicU32 = AtomicU32::new(0);
+static CUSTOM_LEADER_VK: AtomicU32 = AtomicU32::new(0);
+
+fn sync_leader_atomics(cfg: &AppConfig) {
+    HOTKEYS_ENABLED.store(cfg.hotkeys_enabled, Ordering::Relaxed);
+    let pid = match cfg.leader_preset {
+        LeaderPreset::WinBackspace => 0,
+        LeaderPreset::AltGrRightShift => 1,
+        LeaderPreset::CtrlSpace => 2,
+        LeaderPreset::Custom => 3,
+    };
+    LEADER_PRESET_ID.store(pid, Ordering::Relaxed);
+    CUSTOM_LEADER_MOD.store(cfg.custom_leader_mod, Ordering::Relaxed);
+    CUSTOM_LEADER_VK.store(cfg.custom_leader_vk, Ordering::Relaxed);
+}
 
 struct AppState {
     hwnd: HWND,
@@ -278,8 +298,9 @@ fn handle_shift_middle_click(st: &mut AppState) {
 }
 
 fn handle_chord_action(st: &mut AppState, action: ChordAction) {
+    let leader_label = st.config.leader_label();
     match action {
-        ChordAction::ShowShortcuts => toggle_osd_shortcuts(st.config.chords.clone()),
+        ChordAction::ShowShortcuts => toggle_osd_shortcuts(st.config.chords.clone(), leader_label),
         ChordAction::MoveWindow => match move_foreground_window_to_next_monitor() {
             Ok(dest) => show_osd_info("Pencere taşındı", dest),
             Err(e) => show_osd_info("Pencere taşınamadı", e),
@@ -431,39 +452,93 @@ fn is_modifier_vk(vk: u16) -> bool {
     )
 }
 
+unsafe fn is_leader_trigger(vk: u16) -> (bool, bool) {
+    let preset = LEADER_PRESET_ID.load(Ordering::Relaxed);
+    let down = |k: VIRTUAL_KEY| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0;
+    match preset {
+        0 => {
+            // Win + Backspace
+            let hit = vk == VK_BACK.0 && (down(VK_LWIN) || down(VK_RWIN));
+            (hit, hit)
+        }
+        1 => {
+            // AltGr (VK_RMENU) + Right Shift (VK_RSHIFT)
+            let hit = vk == VK_RSHIFT.0 && down(VK_RMENU);
+            (hit, false)
+        }
+        2 => {
+            // Ctrl + Space
+            let hit = vk == VK_SPACE.0 && down(VK_CONTROL) && !down(VK_MENU) && !down(VK_LWIN) && !down(VK_RWIN);
+            (hit, false)
+        }
+        3 => {
+            let target_vk = CUSTOM_LEADER_VK.load(Ordering::Relaxed) as u16;
+            let req = CUSTOM_LEADER_MOD.load(Ordering::Relaxed);
+            if target_vk == 0 || vk != target_vk {
+                return (false, false);
+            }
+            let win_ok = ((req & LEADER_MOD_WIN) != 0) == (down(VK_LWIN) || down(VK_RWIN));
+            let ctrl_ok = ((req & LEADER_MOD_CTRL) != 0) == down(VK_CONTROL);
+            let alt_ok = ((req & LEADER_MOD_ALT) != 0) == down(VK_MENU);
+            let shift_ok = ((req & LEADER_MOD_SHIFT) != 0) == down(VK_SHIFT);
+            let hit = win_ok && ctrl_ok && alt_ok && shift_ok;
+            (hit, hit && (req & LEADER_MOD_WIN) != 0)
+        }
+        _ => (false, false),
+    }
+}
+
 unsafe extern "system" fn key_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && HOTKEYS_ENABLED.load(Ordering::Relaxed) {
+    if code >= 0 {
         let msg = wparam.0 as u32;
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let vk = kb.vkCode as u16;
             let raw_hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed);
 
-            if CHORD_ACTIVE.load(Ordering::Relaxed) {
-                let elapsed = now_ms().saturating_sub(CHORD_ARMED_AT_MS.load(Ordering::Relaxed));
-                if elapsed > CHORD_TIMEOUT_MS {
-                    CHORD_ACTIVE.store(false, Ordering::Relaxed);
-                } else if !is_modifier_vk(vk) {
-                    CHORD_ACTIVE.store(false, Ordering::Relaxed);
-                    // Swallow the key even if Win is still held down so Win+. never opens Emoji Picker
-                    mask_win_key_release();
-                    if raw_hwnd != 0 {
-                        let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
-                        if vk == VK_ESCAPE.0 {
-                            let _ = PostMessageW(hwnd, WM_CHORD_CANCEL, WPARAM(0), LPARAM(0));
-                        } else {
+            // Esc closes the Shortcuts OSD immediately regardless of window focus
+            if vk == VK_ESCAPE.0 && SHORTCUTS_VISIBLE.load(Ordering::Relaxed) {
+                CHORD_ACTIVE.store(false, Ordering::Relaxed);
+                if raw_hwnd != 0 {
+                    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+                    let _ = PostMessageW(hwnd, WM_CHORD_CANCEL, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(1);
+            }
+
+            if HOTKEYS_ENABLED.load(Ordering::Relaxed) {
+                let (is_leader, needs_win_mask) = is_leader_trigger(vk);
+
+                if CHORD_ACTIVE.load(Ordering::Relaxed) {
+                    // Ignore key repeats while holding the leader key so the OSD never flickers
+                    if is_leader {
+                        CHORD_ARMED_AT_MS.store(now_ms(), Ordering::Relaxed);
+                        return LRESULT(1);
+                    }
+                    let elapsed = now_ms().saturating_sub(CHORD_ARMED_AT_MS.load(Ordering::Relaxed));
+                    if elapsed > CHORD_TIMEOUT_MS {
+                        CHORD_ACTIVE.store(false, Ordering::Relaxed);
+                    } else if !is_modifier_vk(vk) {
+                        CHORD_ACTIVE.store(false, Ordering::Relaxed);
+                        // Swallow the key even if Win is still held so Win+. never opens Emoji Picker
+                        if needs_win_mask
+                            || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+                        {
+                            mask_win_key_release();
+                        }
+                        if raw_hwnd != 0 {
+                            let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
                             let _ = PostMessageW(hwnd, WM_CHORD_KEY, WPARAM(vk as usize), LPARAM(0));
                         }
+                        return LRESULT(1);
                     }
-                    return LRESULT(1);
-                }
-            } else if vk == VK_BACK.0 {
-                let lwin = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0;
-                let rwin = (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
-                if lwin || rwin {
+                } else if is_leader {
                     CHORD_ACTIVE.store(true, Ordering::Relaxed);
                     CHORD_ARMED_AT_MS.store(now_ms(), Ordering::Relaxed);
-                    mask_win_key_release();
+                    if needs_win_mask {
+                        mask_win_key_release();
+                    }
                     if raw_hwnd != 0 {
                         let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
                         let _ = PostMessageW(hwnd, WM_CHORD_ARMED, WPARAM(0), LPARAM(0));
@@ -565,7 +640,11 @@ unsafe extern "system" fn main_wnd_proc(
         WM_CHORD_ARMED => {
             APP_STATE.with(|cell| {
                 if let Some(st) = cell.borrow().as_ref() {
-                    show_osd_chord_armed(st.config.chords.show_shortcuts);
+                    show_osd_shortcuts(
+                        st.config.chords.clone(),
+                        st.config.leader_label(),
+                        CHORD_TIMEOUT_MS as u32,
+                    );
                 }
             });
             let _ = SetTimer(hwnd, TIMER_CHORD_TIMEOUT, CHORD_TIMEOUT_MS as u32, None);
@@ -704,7 +783,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_SETTINGS_CHANGED => {
             if let Some(new_cfg) = get_settings_config() {
-                HOTKEYS_ENABLED.store(new_cfg.hotkeys_enabled, Ordering::Relaxed);
+                sync_leader_atomics(&new_cfg);
                 APP_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         st.config = new_cfg.clone();
@@ -849,7 +928,7 @@ fn main() {
         MAIN_HWND_RAW.store(hwnd.0 as isize, Ordering::Relaxed);
 
         let config = AppConfig::load();
-        HOTKEYS_ENABLED.store(config.hotkeys_enabled, Ordering::Relaxed);
+        sync_leader_atomics(&config);
 
         let _osd = create_osd_window(hwnd, config.theme);
         let _flyout = create_flyout_window(hwnd, config.theme);
