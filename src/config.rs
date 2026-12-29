@@ -76,19 +76,25 @@ pub enum ChordAction {
     ModeClone,
     ModeExtend,
     ModeExternal,
+    BrightnessUp,
+    BrightnessDown,
+    CycleAudioOutput,
 }
 
 impl ChordAction {
-    pub const ALL: [ChordAction; 9] = [
+    pub const ALL: [ChordAction; 12] = [
         ChordAction::ShowShortcuts,
         ChordAction::MoveWindow,
         ChordAction::NextMode,
         ChordAction::PrevMode,
         ChordAction::CyclePrimary,
+        ChordAction::CycleAudioOutput,
         ChordAction::ModeInternal,
         ChordAction::ModeClone,
         ChordAction::ModeExtend,
         ChordAction::ModeExternal,
+        ChordAction::BrightnessUp,
+        ChordAction::BrightnessDown,
     ];
 
     pub fn label(self) -> &'static str {
@@ -102,6 +108,9 @@ impl ChordAction {
             ChordAction::ModeClone => "Yinele",
             ChordAction::ModeExtend => "Genişlet",
             ChordAction::ModeExternal => "Yalnız 2. ekran",
+            ChordAction::BrightnessUp => "Monitör parlaklığını artır",
+            ChordAction::BrightnessDown => "Monitör parlaklığını azalt",
+            ChordAction::CycleAudioOutput => "Ses çıkışını değiştir",
         }
     }
 
@@ -116,20 +125,26 @@ impl ChordAction {
             ChordAction::ModeClone => "Yinele",
             ChordAction::ModeExtend => "Genişlet",
             ChordAction::ModeExternal => "Yalnız 2. ekran",
+            ChordAction::BrightnessUp => "Parlaklık artır",
+            ChordAction::BrightnessDown => "Parlaklık azalt",
+            ChordAction::CycleAudioOutput => "Ses çıkışı değiştir",
         }
     }
 
     pub fn default_vk(self) -> u32 {
         match self {
-            ChordAction::ShowShortcuts => 0xBE, // VK_OEM_PERIOD (.)
-            ChordAction::MoveWindow => 0x4D,    // M
-            ChordAction::NextMode => 0x27,      // VK_RIGHT
-            ChordAction::PrevMode => 0x25,      // VK_LEFT
-            ChordAction::CyclePrimary => 0x50,  // P
-            ChordAction::ModeInternal => 0x31,  // 1
-            ChordAction::ModeClone => 0x32,     // 2
-            ChordAction::ModeExtend => 0x33,    // 3
-            ChordAction::ModeExternal => 0x34,  // 4
+            ChordAction::ShowShortcuts => 0xBE,    // VK_OEM_PERIOD (.)
+            ChordAction::MoveWindow => 0x4D,       // M
+            ChordAction::NextMode => 0x27,         // VK_RIGHT
+            ChordAction::PrevMode => 0x25,         // VK_LEFT
+            ChordAction::CyclePrimary => 0x50,     // P
+            ChordAction::ModeInternal => 0x31,     // 1
+            ChordAction::ModeClone => 0x32,        // 2
+            ChordAction::ModeExtend => 0x33,       // 3
+            ChordAction::ModeExternal => 0x34,     // 4
+            ChordAction::BrightnessUp => 0x26,     // VK_UP
+            ChordAction::BrightnessDown => 0x28,   // VK_DOWN
+            ChordAction::CycleAudioOutput => 0x41, // A
         }
     }
 }
@@ -146,6 +161,9 @@ pub struct ChordBindings {
     pub mode_clone: u32,
     pub mode_extend: u32,
     pub mode_external: u32,
+    pub brightness_up: u32,
+    pub brightness_down: u32,
+    pub cycle_audio_output: u32,
 }
 
 impl Default for ChordBindings {
@@ -160,6 +178,9 @@ impl Default for ChordBindings {
             mode_clone: ChordAction::ModeClone.default_vk(),
             mode_extend: ChordAction::ModeExtend.default_vk(),
             mode_external: ChordAction::ModeExternal.default_vk(),
+            brightness_up: ChordAction::BrightnessUp.default_vk(),
+            brightness_down: ChordAction::BrightnessDown.default_vk(),
+            cycle_audio_output: ChordAction::CycleAudioOutput.default_vk(),
         }
     }
 }
@@ -176,6 +197,9 @@ impl ChordBindings {
             ChordAction::ModeClone => self.mode_clone,
             ChordAction::ModeExtend => self.mode_extend,
             ChordAction::ModeExternal => self.mode_external,
+            ChordAction::BrightnessUp => self.brightness_up,
+            ChordAction::BrightnessDown => self.brightness_down,
+            ChordAction::CycleAudioOutput => self.cycle_audio_output,
         }
     }
 
@@ -200,6 +224,9 @@ impl ChordBindings {
             ChordAction::ModeClone => self.mode_clone = vk,
             ChordAction::ModeExtend => self.mode_extend = vk,
             ChordAction::ModeExternal => self.mode_external = vk,
+            ChordAction::BrightnessUp => self.brightness_up = vk,
+            ChordAction::BrightnessDown => self.brightness_down = vk,
+            ChordAction::CycleAudioOutput => self.cycle_audio_output = vk,
         }
     }
 

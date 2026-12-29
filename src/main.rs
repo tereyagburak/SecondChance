@@ -335,6 +335,38 @@ fn handle_chord_action(st: &mut AppState, action: ChordAction) {
         ChordAction::ModeClone => apply_mode(st, DisplayMode::Clone, true),
         ChordAction::ModeExtend => apply_mode(st, DisplayMode::Extend, true),
         ChordAction::ModeExternal => apply_mode(st, DisplayMode::External, true),
+        ChordAction::BrightnessUp | ChordAction::BrightnessDown => {
+            let delta: i32 = if matches!(action, ChordAction::BrightnessUp) {
+                10
+            } else {
+                -10
+            };
+            let monitors = enumerate_monitors();
+            let mut updated = None;
+            for mon in &monitors {
+                if let Some(b) = brightness::get_brightness(mon) {
+                    let next = (b.percent as i32 + delta).clamp(0, 100) as u32;
+                    if let Ok(applied) = brightness::set_brightness(mon, next) {
+                        updated = Some((mon.friendly_name.clone(), applied));
+                    }
+                }
+            }
+            match updated {
+                Some((name, pct)) => {
+                    show_osd_info(format!("Parlaklık: {pct}%"), name);
+                }
+                None => {
+                    show_osd_info(
+                        "Parlaklık ayarlanamadı",
+                        "DDC/CI destekleyen monitör bulunamadı veya HDR açık.",
+                    );
+                }
+            }
+        }
+        ChordAction::CycleAudioOutput => match audio_output::cycle_audio_output(true) {
+            Ok(res) => show_osd_audio_output(res.name, res.index, res.total),
+            Err(e) => show_osd_info("Ses çıkışı değiştirilemedi", e),
+        },
     }
 }
 

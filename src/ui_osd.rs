@@ -241,7 +241,7 @@ pub fn show_osd_shortcuts(chords: ChordBindings, leader_label: String, timeout_m
             });
             SHORTCUTS_VISIBLE.store(true, Ordering::Relaxed);
             st.hover_btn = 0;
-            position_bottom_center(st, 456.0, 296.0);
+            position_bottom_center(st, 456.0, 326.0);
             unsafe {
                 let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
                 let _ = SetTimer(st.hwnd, TIMER_HIDE, timeout_ms, None);
@@ -519,6 +519,39 @@ fn draw_action_icon(
             }
             if let Some(fb) = brush(rt, soft) {
                 rt.FillRoundedRectangle(&rrect(x + 4.5, y + 5.5, x + 17.5, y + 12.5, 1.5), &fb);
+            }
+        },
+        ChordAction::BrightnessUp | ChordAction::BrightnessDown => unsafe {
+            let is_up = matches!(action, ChordAction::BrightnessUp);
+            let cx = x + 11.0;
+            let cy = y + 9.0;
+            if let Some(ab) = brush(rt, accent) {
+                rt.DrawEllipse(
+                    &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    },
+                    &ab,
+                    1.5,
+                    None,
+                );
+                if is_up {
+                    rt.DrawLine(D2D_POINT_2F { x: cx, y: cy - 7.5 }, D2D_POINT_2F { x: cx, y: cy - 5.5 }, &ab, 1.4, None);
+                    rt.DrawLine(D2D_POINT_2F { x: cx, y: cy + 5.5 }, D2D_POINT_2F { x: cx, y: cy + 7.5 }, &ab, 1.4, None);
+                    rt.DrawLine(D2D_POINT_2F { x: cx - 7.5, y: cy }, D2D_POINT_2F { x: cx - 5.5, y: cy }, &ab, 1.4, None);
+                    rt.DrawLine(D2D_POINT_2F { x: cx + 5.5, y: cy }, D2D_POINT_2F { x: cx + 7.5, y: cy }, &ab, 1.4, None);
+                } else {
+                    rt.DrawLine(D2D_POINT_2F { x: cx - 6.5, y: cy }, D2D_POINT_2F { x: cx + 6.5, y: cy }, &ab, 1.3, None);
+                }
+            }
+        },
+        ChordAction::CycleAudioOutput => unsafe {
+            if let Some(ab) = brush(rt, accent) {
+                rt.FillRoundedRectangle(&rrect(x + 4.0, y + 8.0, x + 8.0, y + 14.0, 1.5), &ab);
+                rt.FillRoundedRectangle(&rrect(x + 14.0, y + 8.0, x + 18.0, y + 14.0, 1.5), &ab);
+                rt.DrawLine(D2D_POINT_2F { x: x + 6.0, y: y + 9.0 }, D2D_POINT_2F { x: x + 11.0, y: y + 3.0 }, &ab, 1.6, None);
+                rt.DrawLine(D2D_POINT_2F { x: x + 11.0, y: y + 3.0 }, D2D_POINT_2F { x: x + 16.0, y: y + 9.0 }, &ab, 1.6, None);
             }
         },
         ChordAction::ShowShortcuts => unsafe {
