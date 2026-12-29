@@ -8,6 +8,7 @@ mod theme;
 mod ui_flyout;
 mod ui_osd;
 mod ui_settings;
+mod volume;
 
 use config::{
     is_autostart_enabled, set_autostart_enabled, AppConfig, ChordAction, DisplayMode,
@@ -30,8 +31,8 @@ use ui_flyout::{
 };
 use ui_osd::{
     create_osd_window, hide_osd, is_revert_active, set_osd_theme, show_osd_info, show_osd_preview,
-    show_osd_revert, show_osd_shortcuts, toggle_osd_shortcuts, SHORTCUTS_VISIBLE, WM_OSD_KEEP,
-    WM_OSD_REVERT,
+    show_osd_revert, show_osd_shortcuts, show_osd_volume, toggle_osd_shortcuts, SHORTCUTS_VISIBLE,
+    WM_OSD_KEEP, WM_OSD_REVERT,
 };
 use ui_settings::{
     create_settings_window, get_settings_config, open_settings_window, WM_SETTINGS_CHANGED,
@@ -73,6 +74,7 @@ const WM_HOOK_WHEEL: u32 = WM_APP + 2;
 const WM_CHORD_ARMED: u32 = WM_APP + 3;
 const WM_CHORD_KEY: u32 = WM_APP + 4;
 const WM_CHORD_CANCEL: u32 = WM_APP + 5;
+const WM_HOOK_TASKBAR_WHEEL: u32 = WM_APP + 6;
 
 const TIMER_SCROLL_APPLY: usize = 100;
 const TIMER_CHORD_TIMEOUT: usize = 101;
@@ -93,6 +95,7 @@ static KEY_HOOK: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 static HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
+static TASKBAR_VOLUME_ENABLED: AtomicBool = AtomicBool::new(true);
 static CHORD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CHORD_ARMED_AT_MS: AtomicU64 = AtomicU64::new(0);
 // 0 = Win+Backspace, 1 = AltGr+RShift, 2 = Ctrl+Space, 3 = Custom
@@ -102,6 +105,7 @@ static CUSTOM_LEADER_VK: AtomicU32 = AtomicU32::new(0);
 
 fn sync_leader_atomics(cfg: &AppConfig) {
     HOTKEYS_ENABLED.store(cfg.hotkeys_enabled, Ordering::Relaxed);
+    TASKBAR_VOLUME_ENABLED.store(cfg.taskbar_volume_enabled, Ordering::Relaxed);
     let pid = match cfg.leader_preset {
         LeaderPreset::WinBackspace => 0,
         LeaderPreset::AltGrRightShift => 1,
@@ -557,18 +561,31 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let raw = MAIN_HWND_RAW.load(Ordering::Relaxed);
         if raw != 0 {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
-            if let Some(rc) = get_tray_rect(hwnd) {
-                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-                if info.pt.x >= rc.left
-                    && info.pt.x <= rc.right
-                    && info.pt.y >= rc.top
-                    && info.pt.y <= rc.bottom
-                {
-                    let delta = ((info.mouseData >> 16) as i16) as isize;
-                    if delta != 0 {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            let delta = ((info.mouseData >> 16) as i16) as isize;
+            if delta != 0 {
+                if let Some(rc) = get_tray_rect(hwnd) {
+                    if info.pt.x >= rc.left
+                        && info.pt.x <= rc.right
+                        && info.pt.y >= rc.top
+                        && info.pt.y <= rc.bottom
+                    {
                         let _ = PostMessageW(hwnd, WM_HOOK_WHEEL, WPARAM(delta as usize), LPARAM(0));
                         return LRESULT(1);
                     }
+                }
+                if TASKBAR_VOLUME_ENABLED.load(Ordering::Relaxed)
+                    && volume::is_point_on_taskbar(info.pt)
+                {
+                    let packed = ((info.pt.x as i16 as u16) as usize)
+                        | (((info.pt.y as i16 as u16) as usize) << 16);
+                    let _ = PostMessageW(
+                        hwnd,
+                        WM_HOOK_TASKBAR_WHEEL,
+                        WPARAM(delta as usize),
+                        LPARAM(packed as isize),
+                    );
+                    return LRESULT(1);
                 }
             }
         }
@@ -635,6 +652,29 @@ unsafe extern "system" fn main_wnd_proc(
                     handle_scroll_step(st, delta > 0);
                 }
             });
+            LRESULT(0)
+        }
+        WM_HOOK_TASKBAR_WHEEL => {
+            let delta = wparam.0 as isize;
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let step_pct = APP_STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|s| s.config.volume_step_pct)
+                    .unwrap_or(5)
+            });
+            match volume::handle_taskbar_wheel(POINT { x, y }, delta > 0, step_pct) {
+                volume::TaskbarScrollResult::Adjusted(upd) => {
+                    show_osd_volume(upd.label, upd.percent, upd.is_muted, upd.is_master);
+                }
+                volume::TaskbarScrollResult::NoAudioSession(app) => {
+                    show_osd_info(app, "Bu uygulama için etkin ses oturumu yok.");
+                }
+                volume::TaskbarScrollResult::Error(e) => {
+                    show_osd_info("Ses ayarlanamadı", e);
+                }
+            }
             LRESULT(0)
         }
         WM_CHORD_ARMED => {

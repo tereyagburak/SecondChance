@@ -46,6 +46,12 @@ pub enum OsdContent {
         chords: ChordBindings,
         leader_label: String,
     },
+    Volume {
+        label: String,
+        percent: u32,
+        is_muted: bool,
+        is_master: bool,
+    },
     RevertConfirm {
         mode: DisplayMode,
         total_ms: u32,
@@ -252,6 +258,57 @@ pub fn toggle_osd_shortcuts(chords: ChordBindings, leader_label: String) {
         hide_osd();
     } else {
         show_osd_shortcuts(chords, leader_label, 8000);
+    }
+}
+
+pub fn show_osd_volume(label: String, percent: u32, is_muted: bool, is_master: bool) {
+    OSD_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            SHORTCUTS_VISIBLE.store(false, Ordering::Relaxed);
+            st.content = Some(OsdContent::Volume {
+                label,
+                percent: percent.min(100),
+                is_muted,
+                is_master,
+            });
+            st.hover_btn = 0;
+            position_bottom_center(st, 340.0, 74.0);
+            unsafe {
+                let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
+                let _ = SetTimer(st.hwnd, TIMER_HIDE, 1400, None);
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
+fn draw_speaker_icon(
+    rt: &ID2D1HwndRenderTarget,
+    x: f32,
+    y: f32,
+    percent: u32,
+    is_muted: bool,
+    accent: Rgba,
+    muted_col: Rgba,
+) {
+    unsafe {
+        if let Some(b) = brush(rt, if is_muted || percent == 0 { muted_col } else { accent }) {
+            // Speaker box + cone
+            rt.FillRoundedRectangle(&rrect(x + 2.0, y + 7.0, x + 7.5, y + 15.0, 1.0), &b);
+            rt.DrawLine(D2D_POINT_2F { x: x + 7.0, y: y + 7.5 }, D2D_POINT_2F { x: x + 13.0, y: y + 3.0 }, &b, 2.0, None);
+            rt.DrawLine(D2D_POINT_2F { x: x + 13.0, y: y + 3.0 }, D2D_POINT_2F { x: x + 13.0, y: y + 19.0 }, &b, 2.0, None);
+            rt.DrawLine(D2D_POINT_2F { x: x + 13.0, y: y + 19.0 }, D2D_POINT_2F { x: x + 7.0, y: y + 14.5 }, &b, 2.0, None);
+
+            if is_muted || percent == 0 {
+                rt.DrawLine(D2D_POINT_2F { x: x + 16.5, y: y + 7.5 }, D2D_POINT_2F { x: x + 23.0, y: y + 14.5 }, &b, 1.8, None);
+                rt.DrawLine(D2D_POINT_2F { x: x + 23.0, y: y + 7.5 }, D2D_POINT_2F { x: x + 16.5, y: y + 14.5 }, &b, 1.8, None);
+            } else {
+                rt.DrawLine(D2D_POINT_2F { x: x + 17.0, y: y + 7.5 }, D2D_POINT_2F { x: x + 17.0, y: y + 14.5 }, &b, 1.7, None);
+                if percent >= 45 {
+                    rt.DrawLine(D2D_POINT_2F { x: x + 21.0, y: y + 4.5 }, D2D_POINT_2F { x: x + 21.0, y: y + 17.5 }, &b, 1.7, None);
+                }
+            }
+        }
     }
 }
 
@@ -603,6 +660,83 @@ fn paint_osd(st: &mut OsdState) {
                             pal.accent,
                             DWRITE_TEXT_ALIGNMENT_CENTER,
                         );
+                    }
+                }
+                OsdContent::Volume {
+                    label,
+                    percent,
+                    is_muted,
+                    is_master,
+                } => {
+                    draw_speaker_icon(
+                        &rt,
+                        18.0,
+                        25.0,
+                        percent,
+                        is_muted,
+                        pal.accent,
+                        pal.text_secondary,
+                    );
+                    let title = if is_master {
+                        "Ana Ses".to_string()
+                    } else {
+                        label
+                    };
+                    draw_text(
+                        &rt,
+                        &title,
+                        &st.d2d.font_body_semi,
+                        D2D_RECT_F {
+                            left: 52.0,
+                            top: 14.0,
+                            right: w - 64.0,
+                            bottom: 38.0,
+                        },
+                        pal.text_primary,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    let pct_text = if is_muted {
+                        "Sessiz".to_string()
+                    } else {
+                        format!("{percent}%")
+                    };
+                    draw_text(
+                        &rt,
+                        &pct_text,
+                        &st.d2d.font_body_semi,
+                        D2D_RECT_F {
+                            left: w - 66.0,
+                            top: 14.0,
+                            right: w - 18.0,
+                            bottom: 38.0,
+                        },
+                        if is_muted { pal.text_secondary } else { pal.accent },
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    );
+
+                    let track_left = 52.0;
+                    let track_right = w - 18.0;
+                    let track_top = 46.0;
+                    let track_bot = 53.0;
+                    if let Some(tb) = brush(&rt, pal.border_subtle) {
+                        rt.FillRoundedRectangle(
+                            &rrect(track_left, track_top, track_right, track_bot, 3.5),
+                            &tb,
+                        );
+                    }
+                    let frac = if is_muted {
+                        0.0
+                    } else {
+                        (percent as f32 / 100.0).clamp(0.0, 1.0)
+                    };
+                    let fill_right = track_left + (track_right - track_left) * frac;
+                    if fill_right > track_left + 1.0 {
+                        if let Some(fb) = brush(&rt, pal.accent) {
+                            rt.FillRoundedRectangle(
+                                &rrect(track_left, track_top, fill_right, track_bot, 3.5),
+                                &fb,
+                            );
+                        }
                     }
                 }
                 OsdContent::RevertConfirm {

@@ -259,6 +259,8 @@ pub struct AppConfig {
     pub invert_scroll: bool,
     pub revert_enabled: bool,
     pub revert_seconds: u32,
+    pub taskbar_volume_enabled: bool,
+    pub volume_step_pct: u32,
     pub theme: ThemeMode,
     pub hotkeys_enabled: bool,
     pub leader_preset: LeaderPreset,
@@ -277,6 +279,8 @@ impl Default for AppConfig {
             invert_scroll: false,
             revert_enabled: true,
             revert_seconds: 10,
+            taskbar_volume_enabled: true,
+            volume_step_pct: 5,
             theme: ThemeMode::System,
             // Leader key prevents global conflicts, kept toggleable in Settings
             hotkeys_enabled: true,
@@ -370,6 +374,9 @@ impl AppConfig {
             self.scroll_debounce_ms = 350;
         }
         self.revert_seconds = self.revert_seconds.clamp(5, 30);
+        if !matches!(self.volume_step_pct, 2 | 5 | 10) {
+            self.volume_step_pct = 5;
+        }
     }
 
     pub fn is_mode_enabled(&self, mode: DisplayMode) -> bool {

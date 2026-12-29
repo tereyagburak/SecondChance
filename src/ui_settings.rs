@@ -48,6 +48,8 @@ enum SettingsAction {
     SetDebounce(u32),
     ToggleInvertScroll,
     ToggleRevert,
+    ToggleTaskbarVolume,
+    SetVolumeStep(u32),
     ToggleAutostart,
     SetTheme(ThemeMode),
     ToggleHotkeys,
@@ -465,7 +467,78 @@ fn paint_settings(st: &mut SettingsState) {
                     action: SettingsAction::ToggleRevert,
                 });
                 zi += 1;
-                y += 58.0;
+                y += 52.0;
+
+                // Taskbar app volume mixer row
+                let vol_rc = D2D_RECT_F {
+                    left: pad,
+                    top: y,
+                    right: w - pad,
+                    bottom: y + 42.0,
+                };
+                draw_row_card(&rt, vol_rc.left, vol_rc.top, vol_rc.right, vol_rc.bottom, false, &pal);
+                draw_text(
+                    &rt,
+                    "Görev çubuğu ses kontrolü",
+                    &st.d2d.font_body,
+                    D2D_RECT_F {
+                        left: vol_rc.left + 14.0,
+                        top: vol_rc.top,
+                        right: vol_rc.left + 215.0,
+                        bottom: vol_rc.bottom,
+                    },
+                    pal.text_primary,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+                let steps = [(2u32, "2%"), (5, "5%"), (10, "10%")];
+                let sw = 44.0;
+                let mut sx = vol_rc.right - 66.0 - (steps.len() as f32 * sw + (steps.len() - 1) as f32 * 4.0);
+                for (val, label) in steps {
+                    let src = D2D_RECT_F {
+                        left: sx,
+                        top: vol_rc.top + 9.0,
+                        right: sx + sw,
+                        bottom: vol_rc.bottom - 9.0,
+                    };
+                    let active = st.config.volume_step_pct == val;
+                    let sbg = if active {
+                        pal.accent
+                    } else if st.hover_idx == Some(zi) {
+                        pal.surface_hover
+                    } else {
+                        pal.surface_active.with_alpha(0.35)
+                    };
+                    if let Some(sb) = brush(&rt, sbg) {
+                        rt.FillRoundedRectangle(&rrect(src.left, src.top, src.right, src.bottom, 5.0), &sb);
+                    }
+                    draw_text(
+                        &rt,
+                        label,
+                        &st.d2d.font_caption,
+                        src,
+                        if active { pal.accent_text } else { pal.text_primary },
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                    );
+                    st.zones.push(Zone {
+                        rect: src,
+                        action: SettingsAction::SetVolumeStep(val),
+                    });
+                    zi += 1;
+                    sx += sw + 4.0;
+                }
+                let vt_rc = D2D_RECT_F {
+                    left: vol_rc.right - 58.0,
+                    top: vol_rc.top + 6.0,
+                    right: vol_rc.right - 10.0,
+                    bottom: vol_rc.bottom - 6.0,
+                };
+                draw_toggle(&rt, vol_rc.right - 54.0, vol_rc.top + 11.0, st.config.taskbar_volume_enabled, pal.accent, pal.accent_text, pal.text_secondary, pal.text_secondary);
+                st.zones.push(Zone {
+                    rect: vt_rc,
+                    action: SettingsAction::ToggleTaskbarVolume,
+                });
+                zi += 1;
+                y += 52.0;
 
                 draw_section_label(&rt, &st.d2d, "Sistem ve görünüm", y, w, &pal);
                 y += 22.0;
@@ -1113,6 +1186,16 @@ unsafe extern "system" fn settings_wnd_proc(
                             }
                             SettingsAction::ToggleRevert => {
                                 st.config.revert_enabled = !st.config.revert_enabled;
+                                st.config.save();
+                                notify_main = Some(st.main_hwnd);
+                            }
+                            SettingsAction::ToggleTaskbarVolume => {
+                                st.config.taskbar_volume_enabled = !st.config.taskbar_volume_enabled;
+                                st.config.save();
+                                notify_main = Some(st.main_hwnd);
+                            }
+                            SettingsAction::SetVolumeStep(pct) => {
+                                st.config.volume_step_pct = pct;
                                 st.config.save();
                                 notify_main = Some(st.main_hwnd);
                             }
