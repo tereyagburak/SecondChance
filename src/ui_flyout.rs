@@ -1,11 +1,14 @@
+use crate::brightness::{get_brightness, set_brightness};
 use crate::config::{DisplayMode, ThemeMode};
 use crate::d2d::{brush, draw_mode_glyph, draw_text, hit, rrect, D2dContext};
 use crate::display::MonitorInfo;
 use crate::theme::{apply_win11_backdrop, dpi_scale, Palette};
 use std::cell::RefCell;
+use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
@@ -14,13 +17,15 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW,
     SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE,
-    WM_APP, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_APP, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_FLYOUT_SET_MODE: u32 = WM_APP + 30;
@@ -40,6 +45,7 @@ enum FlyoutAction {
     Mode(usize),
     Monitor(usize),
     CycleHz(usize),
+    BrightnessSlider(usize),
     Settings,
     Exit,
 }
@@ -51,6 +57,10 @@ struct FlyoutState {
     theme: ThemeMode,
     current_mode: DisplayMode,
     monitors: Vec<MonitorInfo>,
+    brightness: Vec<Option<u32>>,
+    slider_rects: Vec<Option<D2D_RECT_F>>,
+    dragging_mon: Option<usize>,
+    last_ddc_push: Instant,
     zones: Vec<HitZone>,
     hover_idx: Option<usize>,
     focus_idx: usize,
@@ -102,6 +112,10 @@ pub fn create_flyout_window(main_hwnd: HWND, theme: ThemeMode) -> HWND {
                 theme,
                 current_mode: DisplayMode::Extend,
                 monitors: Vec::new(),
+                brightness: Vec::new(),
+                slider_rects: Vec::new(),
+                dragging_mon: None,
+                last_ddc_push: Instant::now(),
                 zones: Vec::new(),
                 hover_idx: None,
                 focus_idx: 0,
@@ -126,65 +140,90 @@ pub fn set_flyout_theme(theme: ThemeMode) {
 }
 
 pub fn toggle_flyout(anchor: POINT, current_mode: DisplayMode, monitors: Vec<MonitorInfo>) {
-    FLYOUT_STATE.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            unsafe {
-                if IsWindowVisible(st.hwnd).as_bool() {
-                    let _ = ShowWindow(st.hwnd, SW_HIDE);
-                    return;
-                }
+    // Query DDC/CI brightness outside the RefCell borrow
+    let brightness: Vec<Option<u32>> = monitors
+        .iter()
+        .map(|m| get_brightness(m).map(|b| b.percent))
+        .collect();
+    let bright_rows = brightness.iter().filter(|b| b.is_some()).count() as f32;
 
-                st.current_mode = current_mode;
-                st.monitors = monitors;
-                st.hover_idx = None;
-                st.focus_idx = DisplayMode::ALL
-                    .iter()
-                    .position(|m| *m == current_mode)
-                    .unwrap_or(0);
-
-                let scale = dpi_scale(st.hwnd);
-                let mon_rows = st.monitors.len().max(1) as f32;
-                let logical_w = 340.0;
-                let logical_h = 52.0 + (4.0 * 52.0) + 38.0 + (mon_rows * 48.0) + 56.0;
-
-                let w = (logical_w * scale) as i32;
-                let h = (logical_h * scale) as i32;
-
-                let hmon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                    mi.rcWork
-                } else {
-                    RECT {
-                        left: 0,
-                        top: 0,
-                        right: 1920,
-                        bottom: 1040,
-                    }
-                };
-
-                let pad = (10.0 * scale) as i32;
-                let mut x = anchor.x - w / 2;
-                let mut y = work.bottom - h - pad;
-                if x + w > work.right - pad {
-                    x = work.right - w - pad;
-                }
-                if x < work.left + pad {
-                    x = work.left + pad;
-                }
-                if y < work.top + pad {
-                    y = work.top + pad;
-                }
-
-                let _ = SetWindowPos(st.hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
-                let _ = SetForegroundWindow(st.hwnd);
-                let _ = InvalidateRect(st.hwnd, None, false);
+    let show_params = FLYOUT_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        unsafe {
+            if IsWindowVisible(st.hwnd).as_bool() {
+                return Some((st.hwnd, None));
             }
+
+            st.current_mode = current_mode;
+            st.monitors = monitors;
+            st.brightness = brightness;
+            st.slider_rects = vec![None; st.monitors.len()];
+            st.dragging_mon = None;
+            st.hover_idx = None;
+            st.focus_idx = DisplayMode::ALL
+                .iter()
+                .position(|m| *m == current_mode)
+                .unwrap_or(0);
+
+            let scale = dpi_scale(st.hwnd);
+            let mon_rows = st.monitors.len().max(1) as f32;
+            let logical_w = 340.0;
+            let logical_h =
+                52.0 + (4.0 * 52.0) + 38.0 + (mon_rows * 48.0) + (bright_rows * 30.0) + 56.0;
+
+            let w = (logical_w * scale) as i32;
+            let h = (logical_h * scale) as i32;
+
+            let hmon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                }
+            };
+
+            let pad = (10.0 * scale) as i32;
+            let mut x = anchor.x - w / 2;
+            let mut y = work.bottom - h - pad;
+            if x + w > work.right - pad {
+                x = work.right - w - pad;
+            }
+            if x < work.left + pad {
+                x = work.left + pad;
+            }
+            if y < work.top + pad {
+                y = work.top + pad;
+            }
+
+            Some((st.hwnd, Some((x, y, w, h))))
         }
     });
+
+    if let Some((hwnd, rect)) = show_params {
+        unsafe {
+            match rect {
+                Some((x, y, w, h)) => {
+                    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                None => {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
 }
 
 pub fn hide_flyout() {
@@ -210,6 +249,7 @@ fn dispatch_action(st: &FlyoutState, action: FlyoutAction) {
             FlyoutAction::CycleHz(idx) => {
                 let _ = PostMessageW(st.main_hwnd, WM_FLYOUT_CYCLE_HZ, WPARAM(idx), LPARAM(0));
             }
+            FlyoutAction::BrightnessSlider(_) => {}
             FlyoutAction::Settings => {
                 let _ = PostMessageW(st.main_hwnd, WM_FLYOUT_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
             }
@@ -538,7 +578,98 @@ fn paint_flyout(st: &mut FlyoutState) {
                     zone_i += 1;
                 }
 
-                y += 48.0;
+                y += 46.0;
+
+                // Optional DDC/CI hardware brightness slider for this monitor
+                if let Some(Some(pct)) = st.brightness.get(i).copied() {
+                    let srow = D2D_RECT_F {
+                        left: 14.0,
+                        top: y,
+                        right: w - 14.0,
+                        bottom: y + 24.0,
+                    };
+                    draw_text(
+                        &rt,
+                        "Parlaklık",
+                        &st.d2d.font_caption,
+                        D2D_RECT_F {
+                            left: srow.left + 4.0,
+                            top: srow.top,
+                            right: srow.left + 64.0,
+                            bottom: srow.bottom,
+                        },
+                        pal.text_secondary,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+
+                    let track = D2D_RECT_F {
+                        left: srow.left + 68.0,
+                        top: srow.top + 9.0,
+                        right: srow.right - 44.0,
+                        bottom: srow.top + 15.0,
+                    };
+                    let hit_rc = D2D_RECT_F {
+                        left: track.left - 6.0,
+                        top: srow.top,
+                        right: track.right + 6.0,
+                        bottom: srow.bottom,
+                    };
+                    if i < st.slider_rects.len() {
+                        st.slider_rects[i] = Some(track);
+                    }
+
+                    if let Some(tb) = brush(&rt, pal.surface_active.with_alpha(0.65)) {
+                        rt.FillRoundedRectangle(
+                            &rrect(track.left, track.top, track.right, track.bottom, 3.0),
+                            &tb,
+                        );
+                    }
+                    let frac = (pct.min(100) as f32) / 100.0;
+                    let thumb_x = track.left + (track.right - track.left) * frac;
+                    if thumb_x > track.left + 1.0 {
+                        if let Some(fb) = brush(&rt, pal.accent) {
+                            rt.FillRoundedRectangle(
+                                &rrect(track.left, track.top, thumb_x, track.bottom, 3.0),
+                                &fb,
+                            );
+                        }
+                    }
+                    if let Some(kb) = brush(&rt, pal.accent) {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: thumb_x,
+                                    y: (track.top + track.bottom) * 0.5,
+                                },
+                                radiusX: 6.5,
+                                radiusY: 6.5,
+                            },
+                            &kb,
+                        );
+                    }
+                    draw_text(
+                        &rt,
+                        &format!("{pct}%"),
+                        &st.d2d.font_caption,
+                        D2D_RECT_F {
+                            left: srow.right - 42.0,
+                            top: srow.top,
+                            right: srow.right,
+                            bottom: srow.bottom,
+                        },
+                        pal.text_primary,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    );
+
+                    st.zones.push(HitZone {
+                        rect: hit_rc,
+                        action: FlyoutAction::BrightnessSlider(i),
+                    });
+                    zone_i += 1;
+                    y += 30.0;
+                } else {
+                    y += 2.0;
+                }
             }
             let _ = y;
         }
@@ -616,6 +747,28 @@ fn paint_flyout(st: &mut FlyoutState) {
     }
 }
 
+fn apply_slider_at(st: &mut FlyoutState, mon_idx: usize, px: f32, force_hw: bool) {
+    let Some(Some(track)) = st.slider_rects.get(mon_idx).copied() else {
+        return;
+    };
+    let frac = ((px - track.left) / (track.right - track.left).max(1.0)).clamp(0.0, 1.0);
+    let pct = (frac * 100.0).round() as u32;
+    let changed = st
+        .brightness
+        .get(mon_idx)
+        .and_then(|v| *v)
+        .map(|old| old != pct)
+        .unwrap_or(false);
+    if mon_idx < st.brightness.len() {
+        st.brightness[mon_idx] = Some(pct);
+    }
+    let elapsed_ok = st.last_ddc_push.elapsed().as_millis() >= 45;
+    if (force_hw || (changed && elapsed_ok)) && mon_idx < st.monitors.len() {
+        let _ = set_brightness(&st.monitors[mon_idx], pct);
+        st.last_ddc_push = Instant::now();
+    }
+}
+
 unsafe extern "system" fn flyout_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -625,8 +778,10 @@ unsafe extern "system" fn flyout_wnd_proc(
     match msg {
         WM_PAINT => {
             FLYOUT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    paint_flyout(st);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        paint_flyout(st);
+                    }
                 }
             });
             let _ = ValidateRect(hwnd, None);
@@ -638,21 +793,61 @@ unsafe extern "system" fn flyout_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            let scale = dpi_scale(hwnd);
+            let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
+            let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let mut captured = false;
+            FLYOUT_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if let Some(z) = st
+                            .zones
+                            .iter()
+                            .find(|z| {
+                                matches!(z.action, FlyoutAction::BrightnessSlider(_))
+                                    && hit(px, py, z.rect)
+                            })
+                            .cloned()
+                        {
+                            if let FlyoutAction::BrightnessSlider(idx) = z.action {
+                                st.dragging_mon = Some(idx);
+                                apply_slider_at(st, idx, px, true);
+                                let _ = InvalidateRect(hwnd, None, false);
+                                captured = true;
+                            }
+                        }
+                    }
+                }
+            });
+            if captured {
+                let _ = SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let scale = dpi_scale(hwnd);
             let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
             FLYOUT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    let next = st.zones.iter().position(|z| hit(px, py, z.rect));
-                    let cursor = if next.is_some() { IDC_HAND } else { IDC_ARROW };
-                    let _ = SetCursor(LoadCursorW(None, cursor).unwrap_or_default());
-                    if next != st.hover_idx {
-                        st.hover_idx = next;
-                        if let Some(idx) = next {
-                            st.focus_idx = idx;
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if let Some(idx) = st.dragging_mon {
+                            let _ = SetCursor(LoadCursorW(None, IDC_HAND).unwrap_or_default());
+                            apply_slider_at(st, idx, px, false);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            return;
                         }
-                        let _ = InvalidateRect(hwnd, None, false);
+                        let next = st.zones.iter().position(|z| hit(px, py, z.rect));
+                        let cursor = if next.is_some() { IDC_HAND } else { IDC_ARROW };
+                        let _ = SetCursor(LoadCursorW(None, cursor).unwrap_or_default());
+                        if next != st.hover_idx {
+                            st.hover_idx = next;
+                            if let Some(idx) = next {
+                                st.focus_idx = idx;
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             });
@@ -662,14 +857,29 @@ unsafe extern "system" fn flyout_wnd_proc(
             let scale = dpi_scale(hwnd);
             let px = (lparam.0 & 0xFFFF) as i16 as f32 / scale;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / scale;
+            let mut was_drag = false;
             let mut fire = None;
             FLYOUT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow().as_ref() {
-                    if let Some(z) = st.zones.iter().find(|z| hit(px, py, z.rect)) {
-                        fire = Some((st.hwnd, st.main_hwnd, z.action));
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if let Some(idx) = st.dragging_mon.take() {
+                            apply_slider_at(st, idx, px, true);
+                            let _ = InvalidateRect(hwnd, None, false);
+                            was_drag = true;
+                            return;
+                        }
+                        if let Some(z) = st.zones.iter().find(|z| hit(px, py, z.rect)) {
+                            if !matches!(z.action, FlyoutAction::BrightnessSlider(_)) {
+                                fire = Some((st.hwnd, st.main_hwnd, z.action));
+                            }
+                        }
                     }
                 }
             });
+            if was_drag {
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
             if let Some((fwnd, mwnd, action)) = fire {
                 let _ = ShowWindow(fwnd, SW_HIDE);
                 match action {
@@ -688,6 +898,7 @@ unsafe extern "system" fn flyout_wnd_proc(
                     FlyoutAction::Exit => {
                         let _ = PostMessageW(mwnd, WM_FLYOUT_EXIT, WPARAM(0), LPARAM(0));
                     }
+                    FlyoutAction::BrightnessSlider(_) => {}
                 }
             }
             LRESULT(0)

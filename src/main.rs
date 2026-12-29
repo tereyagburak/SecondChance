@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio_output;
+mod brightness;
 mod config;
 mod d2d;
 mod display;
