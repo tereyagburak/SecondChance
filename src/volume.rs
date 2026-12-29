@@ -108,6 +108,30 @@ fn is_shell_control_name(name: &str) -> bool {
     )
 }
 
+pub fn is_point_on_start_button(pt: POINT) -> bool {
+    unsafe {
+        let Ok(uia): Result<IUIAutomation, _> =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(elem) = uia.ElementFromPoint(pt) else {
+            return false;
+        };
+        let name = elem
+            .CurrentName()
+            .map(|b| b.to_string())
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let auto_id = elem
+            .CurrentAutomationId()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        auto_id == "StartButton" || name == "başlat" || name == "start"
+    }
+}
+
 fn inspect_taskbar_target(pt: POINT) -> Option<(String, String)> {
     unsafe {
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok()?;

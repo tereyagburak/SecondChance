@@ -75,6 +75,7 @@ const WM_CHORD_ARMED: u32 = WM_APP + 3;
 const WM_CHORD_KEY: u32 = WM_APP + 4;
 const WM_CHORD_CANCEL: u32 = WM_APP + 5;
 const WM_HOOK_TASKBAR_WHEEL: u32 = WM_APP + 6;
+const WM_HOOK_START_MCLICK: u32 = WM_APP + 7;
 
 const TIMER_SCROLL_APPLY: usize = 100;
 const TIMER_CHORD_TIMEOUT: usize = 101;
@@ -556,37 +557,104 @@ unsafe extern "system" fn key_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM)
     CallNextHookEx(hook, code, wparam, lparam)
 }
 
+unsafe fn open_windows_search() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0x53), // 'S'
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0x53), // 'S'
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+}
+
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && wparam.0 as u32 == WM_MOUSEWHEEL {
+    if code >= 0 {
         let raw = MAIN_HWND_RAW.load(Ordering::Relaxed);
         if raw != 0 {
             let hwnd = HWND(raw as *mut std::ffi::c_void);
             let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-            let delta = ((info.mouseData >> 16) as i16) as isize;
-            if delta != 0 {
-                if let Some(rc) = get_tray_rect(hwnd) {
-                    if info.pt.x >= rc.left
-                        && info.pt.x <= rc.right
-                        && info.pt.y >= rc.top
-                        && info.pt.y <= rc.bottom
+            let msg = wparam.0 as u32;
+
+            if msg == WM_MOUSEWHEEL {
+                let delta = ((info.mouseData >> 16) as i16) as isize;
+                if delta != 0 {
+                    if let Some(rc) = get_tray_rect(hwnd) {
+                        if info.pt.x >= rc.left
+                            && info.pt.x <= rc.right
+                            && info.pt.y >= rc.top
+                            && info.pt.y <= rc.bottom
+                        {
+                            let _ = PostMessageW(hwnd, WM_HOOK_WHEEL, WPARAM(delta as usize), LPARAM(0));
+                            return LRESULT(1);
+                        }
+                    }
+                    if TASKBAR_VOLUME_ENABLED.load(Ordering::Relaxed)
+                        && volume::is_point_on_taskbar(info.pt)
                     {
-                        let _ = PostMessageW(hwnd, WM_HOOK_WHEEL, WPARAM(delta as usize), LPARAM(0));
+                        let packed = ((info.pt.x as i16 as u16) as usize)
+                            | (((info.pt.y as i16 as u16) as usize) << 16);
+                        let _ = PostMessageW(
+                            hwnd,
+                            WM_HOOK_TASKBAR_WHEEL,
+                            WPARAM(delta as usize),
+                            LPARAM(packed as isize),
+                        );
                         return LRESULT(1);
                     }
                 }
-                if TASKBAR_VOLUME_ENABLED.load(Ordering::Relaxed)
-                    && volume::is_point_on_taskbar(info.pt)
-                {
-                    let packed = ((info.pt.x as i16 as u16) as usize)
-                        | (((info.pt.y as i16 as u16) as usize) << 16);
-                    let _ = PostMessageW(
-                        hwnd,
-                        WM_HOOK_TASKBAR_WHEEL,
-                        WPARAM(delta as usize),
-                        LPARAM(packed as isize),
-                    );
-                    return LRESULT(1);
-                }
+            } else if msg == WM_MBUTTONUP && volume::is_point_on_taskbar(info.pt) {
+                let packed = ((info.pt.x as i16 as u16) as usize)
+                    | (((info.pt.y as i16 as u16) as usize) << 16);
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_HOOK_START_MCLICK,
+                    WPARAM(0),
+                    LPARAM(packed as isize),
+                );
             }
         }
     }
@@ -664,9 +732,10 @@ unsafe extern "system" fn main_wnd_proc(
                     .map(|s| s.config.volume_step_pct)
                     .unwrap_or(5)
             });
-            match volume::handle_taskbar_wheel(POINT { x, y }, delta > 0, step_pct) {
+            let anchor = POINT { x, y };
+            match volume::handle_taskbar_wheel(anchor, delta > 0, step_pct) {
                 volume::TaskbarScrollResult::Adjusted(upd) => {
-                    show_osd_volume(upd.label, upd.percent, upd.is_muted, upd.is_master);
+                    show_osd_volume(upd.label, upd.percent, upd.is_muted, upd.is_master, anchor);
                 }
                 volume::TaskbarScrollResult::NoAudioSession(app) => {
                     show_osd_info(app, "Bu uygulama için etkin ses oturumu yok.");
@@ -674,6 +743,14 @@ unsafe extern "system" fn main_wnd_proc(
                 volume::TaskbarScrollResult::Error(e) => {
                     show_osd_info("Ses ayarlanamadı", e);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_HOOK_START_MCLICK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if volume::is_point_on_start_button(POINT { x, y }) {
+                open_windows_search();
             }
             LRESULT(0)
         }

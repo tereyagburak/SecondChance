@@ -261,7 +261,79 @@ pub fn toggle_osd_shortcuts(chords: ChordBindings, leader_label: String) {
     }
 }
 
-pub fn show_osd_volume(label: String, percent: u32, is_muted: bool, is_master: bool) {
+fn position_near_cursor(st: &mut OsdState, logical_w: f32, logical_h: f32, anchor: POINT) {
+    unsafe {
+        let scale = dpi_scale(st.hwnd);
+        let w = (logical_w * scale) as i32;
+        let h = (logical_h * scale) as i32;
+
+        let hmon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let bounds = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        };
+        let work = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcWork
+        } else {
+            bounds
+        };
+
+        let pad = (8.0 * scale) as i32;
+        let mut x = anchor.x - w / 2;
+        let mut y = (anchor.y - h - (14.0 * scale) as i32).min(work.bottom - h - pad);
+
+        if x < bounds.left + pad {
+            x = bounds.left + pad;
+        }
+        if x + w > bounds.right - pad {
+            x = bounds.right - w - pad;
+        }
+        if y < bounds.top + pad {
+            y = anchor.y + (18.0 * scale) as i32;
+        }
+
+        let is_vis = IsWindowVisible(st.hwnd).as_bool();
+        if is_vis && st.last_size == (w, h) {
+            let mut cur_rc = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(st.hwnd, &mut cur_rc);
+            // Ignore tiny cursor jitters so the Acrylic pill never flickers while scrolling
+            if (cur_rc.left - x).abs() < 48 && (cur_rc.top - y).abs() < 24 {
+                return;
+            }
+            let _ = SetWindowPos(st.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+            return;
+        }
+
+        st.last_size = (w, h);
+        let _ = SetWindowPos(
+            st.hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+pub fn show_osd_volume(
+    label: String,
+    percent: u32,
+    is_muted: bool,
+    is_master: bool,
+    anchor: POINT,
+) {
     OSD_STATE.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             SHORTCUTS_VISIBLE.store(false, Ordering::Relaxed);
@@ -272,10 +344,10 @@ pub fn show_osd_volume(label: String, percent: u32, is_muted: bool, is_master: b
                 is_master,
             });
             st.hover_btn = 0;
-            position_bottom_center(st, 340.0, 74.0);
+            position_near_cursor(st, 212.0, 48.0, anchor);
             unsafe {
                 let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
-                let _ = SetTimer(st.hwnd, TIMER_HIDE, 1400, None);
+                let _ = SetTimer(st.hwnd, TIMER_HIDE, 1250, None);
                 let _ = InvalidateRect(st.hwnd, None, false);
             }
         }
@@ -670,8 +742,8 @@ fn paint_osd(st: &mut OsdState) {
                 } => {
                     draw_speaker_icon(
                         &rt,
-                        18.0,
-                        25.0,
+                        10.0,
+                        13.0,
                         percent,
                         is_muted,
                         pal.accent,
@@ -685,12 +757,12 @@ fn paint_osd(st: &mut OsdState) {
                     draw_text(
                         &rt,
                         &title,
-                        &st.d2d.font_body_semi,
+                        &st.d2d.font_caption,
                         D2D_RECT_F {
-                            left: 52.0,
-                            top: 14.0,
-                            right: w - 64.0,
-                            bottom: 38.0,
+                            left: 38.0,
+                            top: 7.0,
+                            right: w - 48.0,
+                            bottom: 27.0,
                         },
                         pal.text_primary,
                         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -703,24 +775,24 @@ fn paint_osd(st: &mut OsdState) {
                     draw_text(
                         &rt,
                         &pct_text,
-                        &st.d2d.font_body_semi,
+                        &st.d2d.font_caption,
                         D2D_RECT_F {
-                            left: w - 66.0,
-                            top: 14.0,
-                            right: w - 18.0,
-                            bottom: 38.0,
+                            left: w - 50.0,
+                            top: 7.0,
+                            right: w - 12.0,
+                            bottom: 27.0,
                         },
                         if is_muted { pal.text_secondary } else { pal.accent },
                         DWRITE_TEXT_ALIGNMENT_TRAILING,
                     );
 
-                    let track_left = 52.0;
-                    let track_right = w - 18.0;
-                    let track_top = 46.0;
-                    let track_bot = 53.0;
+                    let track_left = 38.0;
+                    let track_right = w - 12.0;
+                    let track_top = 31.0;
+                    let track_bot = 36.0;
                     if let Some(tb) = brush(&rt, pal.border_subtle) {
                         rt.FillRoundedRectangle(
-                            &rrect(track_left, track_top, track_right, track_bot, 3.5),
+                            &rrect(track_left, track_top, track_right, track_bot, 2.5),
                             &tb,
                         );
                     }
@@ -733,7 +805,7 @@ fn paint_osd(st: &mut OsdState) {
                     if fill_right > track_left + 1.0 {
                         if let Some(fb) = brush(&rt, pal.accent) {
                             rt.FillRoundedRectangle(
-                                &rrect(track_left, track_top, fill_right, track_bot, 3.5),
+                                &rrect(track_left, track_top, fill_right, track_bot, 2.5),
                                 &fb,
                             );
                         }
