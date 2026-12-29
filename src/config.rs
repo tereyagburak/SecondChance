@@ -45,6 +45,15 @@ impl DisplayMode {
     pub fn is_single_screen(self) -> bool {
         matches!(self, DisplayMode::Internal | DisplayMode::External)
     }
+
+    pub fn next(self) -> DisplayMode {
+        match self {
+            DisplayMode::Internal => DisplayMode::Clone,
+            DisplayMode::Clone => DisplayMode::Extend,
+            DisplayMode::Extend => DisplayMode::External,
+            DisplayMode::External => DisplayMode::Internal,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +62,160 @@ pub enum ThemeMode {
     System,
     Dark,
     Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChordAction {
+    ShowShortcuts,
+    MoveWindow,
+    NextMode,
+    PrevMode,
+    CyclePrimary,
+    ModeInternal,
+    ModeClone,
+    ModeExtend,
+    ModeExternal,
+}
+
+impl ChordAction {
+    pub const ALL: [ChordAction; 9] = [
+        ChordAction::ShowShortcuts,
+        ChordAction::MoveWindow,
+        ChordAction::NextMode,
+        ChordAction::PrevMode,
+        ChordAction::CyclePrimary,
+        ChordAction::ModeInternal,
+        ChordAction::ModeClone,
+        ChordAction::ModeExtend,
+        ChordAction::ModeExternal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChordAction::ShowShortcuts => "Kısayolları göster",
+            ChordAction::MoveWindow => "Aktif pencereyi diğer ekrana gönder",
+            ChordAction::NextMode => "Sonraki ekran modu",
+            ChordAction::PrevMode => "Önceki ekran modu",
+            ChordAction::CyclePrimary => "Ana ekranı değiştir",
+            ChordAction::ModeInternal => "Yalnız 1. ekran",
+            ChordAction::ModeClone => "Yinele",
+            ChordAction::ModeExtend => "Genişlet",
+            ChordAction::ModeExternal => "Yalnız 2. ekran",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ChordAction::ShowShortcuts => "Bu pencereyi aç / kapat",
+            ChordAction::MoveWindow => "Pencereyi gönder",
+            ChordAction::NextMode => "Sonraki mod",
+            ChordAction::PrevMode => "Önceki mod",
+            ChordAction::CyclePrimary => "Ana ekranı değiştir",
+            ChordAction::ModeInternal => "Yalnız 1. ekran",
+            ChordAction::ModeClone => "Yinele",
+            ChordAction::ModeExtend => "Genişlet",
+            ChordAction::ModeExternal => "Yalnız 2. ekran",
+        }
+    }
+
+    pub fn default_vk(self) -> u32 {
+        match self {
+            ChordAction::ShowShortcuts => 0xBE, // VK_OEM_PERIOD (.)
+            ChordAction::MoveWindow => 0x4D,    // M
+            ChordAction::NextMode => 0x27,      // VK_RIGHT
+            ChordAction::PrevMode => 0x25,      // VK_LEFT
+            ChordAction::CyclePrimary => 0x50,  // P
+            ChordAction::ModeInternal => 0x31,  // 1
+            ChordAction::ModeClone => 0x32,     // 2
+            ChordAction::ModeExtend => 0x33,    // 3
+            ChordAction::ModeExternal => 0x34,  // 4
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChordBindings {
+    pub show_shortcuts: u32,
+    pub move_window: u32,
+    pub next_mode: u32,
+    pub prev_mode: u32,
+    pub cycle_primary: u32,
+    pub mode_internal: u32,
+    pub mode_clone: u32,
+    pub mode_extend: u32,
+    pub mode_external: u32,
+}
+
+impl Default for ChordBindings {
+    fn default() -> Self {
+        Self {
+            show_shortcuts: ChordAction::ShowShortcuts.default_vk(),
+            move_window: ChordAction::MoveWindow.default_vk(),
+            next_mode: ChordAction::NextMode.default_vk(),
+            prev_mode: ChordAction::PrevMode.default_vk(),
+            cycle_primary: ChordAction::CyclePrimary.default_vk(),
+            mode_internal: ChordAction::ModeInternal.default_vk(),
+            mode_clone: ChordAction::ModeClone.default_vk(),
+            mode_extend: ChordAction::ModeExtend.default_vk(),
+            mode_external: ChordAction::ModeExternal.default_vk(),
+        }
+    }
+}
+
+impl ChordBindings {
+    pub fn get(&self, action: ChordAction) -> u32 {
+        match action {
+            ChordAction::ShowShortcuts => self.show_shortcuts,
+            ChordAction::MoveWindow => self.move_window,
+            ChordAction::NextMode => self.next_mode,
+            ChordAction::PrevMode => self.prev_mode,
+            ChordAction::CyclePrimary => self.cycle_primary,
+            ChordAction::ModeInternal => self.mode_internal,
+            ChordAction::ModeClone => self.mode_clone,
+            ChordAction::ModeExtend => self.mode_extend,
+            ChordAction::ModeExternal => self.mode_external,
+        }
+    }
+
+    pub fn set(&mut self, action: ChordAction, vk: u32) {
+        // Clear any conflicting slot so each key maps to one action
+        for other in ChordAction::ALL {
+            if other != action && self.get(other) == vk {
+                self.set_raw(other, 0);
+            }
+        }
+        self.set_raw(action, vk);
+    }
+
+    fn set_raw(&mut self, action: ChordAction, vk: u32) {
+        match action {
+            ChordAction::ShowShortcuts => self.show_shortcuts = vk,
+            ChordAction::MoveWindow => self.move_window = vk,
+            ChordAction::NextMode => self.next_mode = vk,
+            ChordAction::PrevMode => self.prev_mode = vk,
+            ChordAction::CyclePrimary => self.cycle_primary = vk,
+            ChordAction::ModeInternal => self.mode_internal = vk,
+            ChordAction::ModeClone => self.mode_clone = vk,
+            ChordAction::ModeExtend => self.mode_extend = vk,
+            ChordAction::ModeExternal => self.mode_external = vk,
+        }
+    }
+
+    pub fn find_action(&self, vk: u32) -> Option<ChordAction> {
+        if vk == 0 {
+            return None;
+        }
+        ChordAction::ALL.into_iter().find(|&a| self.get(a) == vk)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRule {
+    pub exe_name: String,
+    pub mode: DisplayMode,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,18 +228,10 @@ pub struct AppConfig {
     pub revert_seconds: u32,
     pub theme: ThemeMode,
     pub hotkeys_enabled: bool,
-    pub hotkey_next_vk: u32,
-    pub hotkey_next_mod: u32,
-    pub hotkey_prev_vk: u32,
-    pub hotkey_prev_mod: u32,
-    pub hotkey_primary_vk: u32,
-    pub hotkey_primary_mod: u32,
+    pub chords: ChordBindings,
+    pub app_rules_enabled: bool,
+    pub app_rules: Vec<AppRule>,
 }
-
-// Modifier flags matching Win32 MOD_ALT (1), MOD_CONTROL (2), MOD_SHIFT (4)
-pub const HK_MOD_ALT: u32 = 0x0001;
-pub const HK_MOD_CTRL: u32 = 0x0002;
-pub const HK_MOD_SHIFT: u32 = 0x0004;
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -87,13 +242,11 @@ impl Default for AppConfig {
             revert_enabled: true,
             revert_seconds: 10,
             theme: ThemeMode::System,
-            hotkeys_enabled: false,
-            hotkey_next_vk: 0x27,    // VK_RIGHT
-            hotkey_next_mod: HK_MOD_CTRL | HK_MOD_ALT,
-            hotkey_prev_vk: 0x25,    // VK_LEFT
-            hotkey_prev_mod: HK_MOD_CTRL | HK_MOD_ALT,
-            hotkey_primary_vk: 0x4D, // 'M'
-            hotkey_primary_mod: HK_MOD_CTRL | HK_MOD_ALT,
+            // Leader key (Win + Backspace) prevents global conflicts, kept toggleable in Settings
+            hotkeys_enabled: true,
+            chords: ChordBindings::default(),
+            app_rules_enabled: true,
+            app_rules: Vec::new(),
         }
     }
 }
@@ -186,31 +339,34 @@ impl AppConfig {
     }
 }
 
-pub fn format_hotkey(mods: u32, vk: u32) -> String {
-    let mut parts = Vec::new();
-    if mods & HK_MOD_CTRL != 0 {
-        parts.push("Ctrl");
-    }
-    if mods & HK_MOD_ALT != 0 {
-        parts.push("Alt");
-    }
-    if mods & HK_MOD_SHIFT != 0 {
-        parts.push("Shift");
-    }
-    let key = match vk {
-        0x25 => "Sol".to_string(),
-        0x26 => "Yukarı".to_string(),
-        0x27 => "Sağ".to_string(),
-        0x28 => "Aşağı".to_string(),
+pub fn format_vk_label(vk: u32) -> String {
+    match vk {
+        0 => "Atanmadı".to_string(),
+        0x25 => "←".to_string(),
+        0x26 => "↑".to_string(),
+        0x27 => "→".to_string(),
+        0x28 => "↓".to_string(),
         0x20 => "Space".to_string(),
+        0x0D => "Enter".to_string(),
+        0x09 => "Tab".to_string(),
+        0xBE => ".".to_string(),
+        0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
+        0xBB => "=".to_string(),
+        0xBF => "/".to_string(),
+        0xBA => ";".to_string(),
+        0xDE => "'".to_string(),
+        0xDB => "[".to_string(),
+        0xDD => "]".to_string(),
+        0xDC => "\\".to_string(),
+        0xC0 => "`".to_string(),
         b if (0x30..=0x39).contains(&b) || (0x41..=0x5A).contains(&b) => {
             (b as u8 as char).to_string()
         }
+        b if (0x60..=0x69).contains(&b) => format!("Num{}", b - 0x60),
         b if (0x70..=0x7B).contains(&b) => format!("F{}", b - 0x6F),
         other => format!("0x{other:X}"),
-    };
-    parts.push(&key);
-    parts.join(" + ")
+    }
 }
 
 const RUN_KEY_PATH: windows::core::PCWSTR =

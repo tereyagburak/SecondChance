@@ -1,45 +1,54 @@
-use crate::config::{DisplayMode, ThemeMode};
+use crate::config::{format_vk_label, ChordAction, ChordBindings, DisplayMode, ThemeMode};
 use crate::d2d::{brush, draw_mode_glyph, draw_text, hit, rrect, D2dContext};
-use crate::theme::{apply_win11_backdrop, dpi_scale, Palette};
+use crate::theme::{apply_win11_backdrop, dpi_scale, Palette, Rgba};
 use std::cell::RefCell;
+use std::time::Instant;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, KillTimer, LoadCursorW,
-    PostMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassW, SetCursor, SetTimer, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
+    WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_OSD_KEEP: u32 = WM_APP + 20;
 pub const WM_OSD_REVERT: u32 = WM_APP + 21;
 
 const TIMER_HIDE: usize = 1;
-const TIMER_REVERT_TICK: usize = 2;
+const TIMER_REVERT_SMOOTH: usize = 2;
 
 #[derive(Clone)]
 pub enum OsdContent {
     Preview {
         mode: DisplayMode,
-        progress: f32,
         enabled: Vec<DisplayMode>,
     },
     Info {
         title: String,
         subtitle: String,
     },
+    ChordArmed {
+        shortcuts_key: String,
+    },
+    Shortcuts {
+        chords: ChordBindings,
+    },
     RevertConfirm {
         mode: DisplayMode,
-        seconds_left: u32,
+        total_ms: u32,
+        started_at: Instant,
     },
 }
 
@@ -51,7 +60,7 @@ struct OsdState {
     content: Option<OsdContent>,
     keep_rect: D2D_RECT_F,
     revert_rect: D2D_RECT_F,
-    hover_btn: u8, // 0 none, 1 keep, 2 revert
+    hover_btn: u8,
 }
 
 thread_local! {
@@ -105,7 +114,6 @@ pub fn create_osd_window(main_hwnd: HWND, theme: ThemeMode) -> HWND {
             });
         });
 
-        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
         hwnd
     }
 }
@@ -129,7 +137,7 @@ fn position_bottom_center(hwnd: HWND, logical_w: f32, logical_h: f32) {
         let w = (logical_w * scale) as i32;
         let h = (logical_h * scale) as i32;
 
-        let mut pt = windows::Win32::Foundation::POINT::default();
+        let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -165,15 +173,11 @@ fn position_bottom_center(hwnd: HWND, logical_w: f32, logical_h: f32) {
 pub fn show_osd_preview(mode: DisplayMode, enabled: Vec<DisplayMode>, debounce_ms: u32) {
     OSD_STATE.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
-            st.content = Some(OsdContent::Preview {
-                mode,
-                progress: 1.0,
-                enabled,
-            });
+            st.content = Some(OsdContent::Preview { mode, enabled });
             st.hover_btn = 0;
             position_bottom_center(st.hwnd, 320.0, 82.0);
             unsafe {
-                let _ = KillTimer(st.hwnd, TIMER_REVERT_TICK);
+                let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
                 let hold = debounce_ms.max(700) + 600;
                 let _ = SetTimer(st.hwnd, TIMER_HIDE, hold, None);
                 let _ = InvalidateRect(st.hwnd, None, false);
@@ -192,8 +196,48 @@ pub fn show_osd_info(title: impl Into<String>, subtitle: impl Into<String>) {
             st.hover_btn = 0;
             position_bottom_center(st.hwnd, 420.0, 84.0);
             unsafe {
-                let _ = KillTimer(st.hwnd, TIMER_REVERT_TICK);
+                let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
                 let _ = SetTimer(st.hwnd, TIMER_HIDE, 2400, None);
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
+pub fn show_osd_chord_armed(shortcuts_vk: u32) {
+    OSD_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.content = Some(OsdContent::ChordArmed {
+                shortcuts_key: format_vk_label(shortcuts_vk),
+            });
+            st.hover_btn = 0;
+            position_bottom_center(st.hwnd, 350.0, 56.0);
+            unsafe {
+                let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
+                let _ = SetTimer(st.hwnd, TIMER_HIDE, 4000, None);
+                let _ = InvalidateRect(st.hwnd, None, false);
+            }
+        }
+    });
+}
+
+pub fn toggle_osd_shortcuts(chords: ChordBindings) {
+    OSD_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            if matches!(st.content, Some(OsdContent::Shortcuts { .. })) {
+                unsafe {
+                    let _ = KillTimer(st.hwnd, TIMER_HIDE);
+                    let _ = ShowWindow(st.hwnd, SW_HIDE);
+                }
+                st.content = None;
+                return;
+            }
+            st.content = Some(OsdContent::Shortcuts { chords });
+            st.hover_btn = 0;
+            position_bottom_center(st.hwnd, 440.0, 290.0);
+            unsafe {
+                let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
+                let _ = SetTimer(st.hwnd, TIMER_HIDE, 6500, None);
                 let _ = InvalidateRect(st.hwnd, None, false);
             }
         }
@@ -205,13 +249,14 @@ pub fn show_osd_revert(mode: DisplayMode, seconds: u32) {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.content = Some(OsdContent::RevertConfirm {
                 mode,
-                seconds_left: seconds,
+                total_ms: seconds.max(1) * 1000,
+                started_at: Instant::now(),
             });
             st.hover_btn = 0;
-            position_bottom_center(st.hwnd, 388.0, 96.0);
+            position_bottom_center(st.hwnd, 396.0, 102.0);
             unsafe {
                 let _ = KillTimer(st.hwnd, TIMER_HIDE);
-                let _ = SetTimer(st.hwnd, TIMER_REVERT_TICK, 1000, None);
+                let _ = SetTimer(st.hwnd, TIMER_REVERT_SMOOTH, 50, None);
                 let _ = InvalidateRect(st.hwnd, None, false);
             }
         }
@@ -223,7 +268,7 @@ pub fn hide_osd() {
         if let Some(st) = cell.borrow_mut().as_mut() {
             unsafe {
                 let _ = KillTimer(st.hwnd, TIMER_HIDE);
-                let _ = KillTimer(st.hwnd, TIMER_REVERT_TICK);
+                let _ = KillTimer(st.hwnd, TIMER_REVERT_SMOOTH);
                 let _ = ShowWindow(st.hwnd, SW_HIDE);
             }
             st.content = None;
@@ -238,6 +283,80 @@ pub fn is_revert_active() -> bool {
             Some(OsdContent::RevertConfirm { .. })
         )
     })
+}
+
+fn draw_action_icon(
+    rt: &ID2D1HwndRenderTarget,
+    action: ChordAction,
+    x: f32,
+    y: f32,
+    accent: Rgba,
+    muted: Rgba,
+    soft: Rgba,
+) {
+    match action {
+        ChordAction::ModeInternal => draw_mode_glyph(rt, DisplayMode::Internal, x, y, 22.0, 18.0, accent, muted, soft),
+        ChordAction::ModeClone => draw_mode_glyph(rt, DisplayMode::Clone, x, y, 22.0, 18.0, accent, muted, soft),
+        ChordAction::ModeExtend => draw_mode_glyph(rt, DisplayMode::Extend, x, y, 22.0, 18.0, accent, muted, soft),
+        ChordAction::ModeExternal => draw_mode_glyph(rt, DisplayMode::External, x, y, 22.0, 18.0, accent, muted, soft),
+        ChordAction::MoveWindow => unsafe {
+            if let Some(b) = brush(rt, muted) {
+                rt.DrawRoundedRectangle(&rrect(x + 2.0, y + 3.0, x + 13.0, y + 14.0, 2.0), &b, 1.3, None);
+            }
+            if let Some(ab) = brush(rt, accent) {
+                rt.DrawLine(D2D_POINT_2F { x: x + 9.0, y: y + 9.0 }, D2D_POINT_2F { x: x + 19.0, y: y + 9.0 }, &ab, 1.6, None);
+                rt.DrawLine(D2D_POINT_2F { x: x + 15.5, y: y + 5.5 }, D2D_POINT_2F { x: x + 19.5, y: y + 9.0 }, &ab, 1.6, None);
+                rt.DrawLine(D2D_POINT_2F { x: x + 15.5, y: y + 12.5 }, D2D_POINT_2F { x: x + 19.5, y: y + 9.0 }, &ab, 1.6, None);
+            }
+        },
+        ChordAction::NextMode => unsafe {
+            if let Some(ab) = brush(rt, accent) {
+                rt.DrawLine(D2D_POINT_2F { x: x + 4.0, y: y + 9.0 }, D2D_POINT_2F { x: x + 18.0, y: y + 9.0 }, &ab, 1.6, None);
+                rt.DrawLine(D2D_POINT_2F { x: x + 13.0, y: y + 4.5 }, D2D_POINT_2F { x: x + 18.0, y: y + 9.0 }, &ab, 1.6, None);
+                rt.DrawLine(D2D_POINT_2F { x: x + 13.0, y: y + 13.5 }, D2D_POINT_2F { x: x + 18.0, y: y + 9.0 }, &ab, 1.6, None);
+            }
+        },
+        ChordAction::PrevMode => unsafe {
+            if let Some(ab) = brush(rt, accent) {
+                rt.DrawLine(D2D_POINT_2F { x: x + 18.0, y: y + 9.0 }, D2D_POINT_2F { x: x + 4.0, y: y + 9.0 }, &ab, 1.6, None);
+                rt.DrawLine(D2D_POINT_2F { x: x + 9.0, y: y + 4.5 }, D2D_POINT_2F { x: x + 4.0, y: y + 9.0 }, &ab, 1.6, None);
+                rt.DrawLine(D2D_POINT_2F { x: x + 9.0, y: y + 13.5 }, D2D_POINT_2F { x: x + 4.0, y: y + 9.0 }, &ab, 1.6, None);
+            }
+        },
+        ChordAction::CyclePrimary => unsafe {
+            if let Some(ab) = brush(rt, accent) {
+                rt.DrawRoundedRectangle(&rrect(x + 2.0, y + 3.0, x + 20.0, y + 15.0, 2.5), &ab, 1.5, None);
+            }
+            if let Some(fb) = brush(rt, soft) {
+                rt.FillRoundedRectangle(&rrect(x + 4.5, y + 5.5, x + 17.5, y + 12.5, 1.5), &fb);
+            }
+        },
+        ChordAction::ShowShortcuts => unsafe {
+            if let Some(b) = brush(rt, accent) {
+                rt.DrawRoundedRectangle(&rrect(x + 2.0, y + 4.0, x + 20.0, y + 15.0, 2.5), &b, 1.3, None);
+                for kx in [5.5f32, 9.5, 13.5] {
+                    rt.FillRectangle(
+                        &D2D_RECT_F {
+                            left: x + kx,
+                            top: y + 7.5,
+                            right: x + kx + 2.2,
+                            bottom: y + 9.5,
+                        },
+                        &b,
+                    );
+                }
+                rt.FillRectangle(
+                    &D2D_RECT_F {
+                        left: x + 6.0,
+                        top: y + 11.2,
+                        right: x + 16.0,
+                        bottom: y + 12.8,
+                    },
+                    &b,
+                );
+            }
+        },
+    }
 }
 
 fn paint_osd(st: &mut OsdState) {
@@ -262,11 +381,7 @@ fn paint_osd(st: &mut OsdState) {
 
         if let Some(content) = st.content.clone() {
             match content {
-                OsdContent::Preview {
-                    mode,
-                    progress: _,
-                    enabled,
-                } => {
+                OsdContent::Preview { mode, enabled } => {
                     draw_mode_glyph(
                         &rt,
                         mode,
@@ -305,7 +420,6 @@ fn paint_osd(st: &mut OsdState) {
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                     );
 
-                    // Dots showing enabled modes and which one is targeted
                     let count = enabled.len();
                     let gap = 10.0;
                     let total_w = (count.saturating_sub(1)) as f32 * gap;
@@ -319,7 +433,7 @@ fn paint_osd(st: &mut OsdState) {
                         };
                         if let Some(db) = brush(&rt, color) {
                             let ellipse = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                                point: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F {
+                                point: D2D_POINT_2F {
                                     x: start_x + i as f32 * gap,
                                     y: h - 12.0,
                                 },
@@ -358,7 +472,164 @@ fn paint_osd(st: &mut OsdState) {
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                     );
                 }
-                OsdContent::RevertConfirm { mode, seconds_left } => {
+                OsdContent::ChordArmed { shortcuts_key } => {
+                    draw_action_icon(
+                        &rt,
+                        ChordAction::ShowShortcuts,
+                        16.0,
+                        18.0,
+                        pal.accent,
+                        pal.text_secondary,
+                        pal.accent_soft,
+                    );
+                    draw_text(
+                        &rt,
+                        "Win + Backspace aktif",
+                        &st.d2d.font_body_semi,
+                        D2D_RECT_F {
+                            left: 46.0,
+                            top: 0.0,
+                            right: 215.0,
+                            bottom: h,
+                        },
+                        pal.text_primary,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    draw_text(
+                        &rt,
+                        &format!("{shortcuts_key} kısayollar · Esc iptal"),
+                        &st.d2d.font_caption,
+                        D2D_RECT_F {
+                            left: 205.0,
+                            top: 0.0,
+                            right: w - 16.0,
+                            bottom: h,
+                        },
+                        pal.accent,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    );
+                }
+                OsdContent::Shortcuts { chords } => {
+                    draw_text(
+                        &rt,
+                        "SecondChance Kısayolları",
+                        &st.d2d.font_body_semi,
+                        D2D_RECT_F {
+                            left: 16.0,
+                            top: 12.0,
+                            right: 260.0,
+                            bottom: 34.0,
+                        },
+                        pal.text_primary,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    draw_text(
+                        &rt,
+                        "Ön tuş: Win + Backspace",
+                        &st.d2d.font_caption,
+                        D2D_RECT_F {
+                            left: w - 180.0,
+                            top: 12.0,
+                            right: w - 16.0,
+                            bottom: 34.0,
+                        },
+                        pal.accent,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    );
+
+                    if let Some(div) = brush(&rt, pal.border_subtle) {
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: 16.0,
+                                top: 38.0,
+                                right: w - 16.0,
+                                bottom: 39.0,
+                            },
+                            &div,
+                        );
+                    }
+
+                    let col_w = (w - 40.0) / 2.0;
+                    for (i, action) in ChordAction::ALL.iter().enumerate() {
+                        let col = i % 2;
+                        let row = i / 2;
+                        let x = 16.0 + col as f32 * (col_w + 8.0);
+                        let y = 48.0 + row as f32 * 44.0;
+                        let card = D2D_RECT_F {
+                            left: x,
+                            top: y,
+                            right: x + col_w,
+                            bottom: y + 36.0,
+                        };
+                        if let Some(cb) = brush(&rt, pal.surface) {
+                            rt.FillRoundedRectangle(
+                                &rrect(card.left, card.top, card.right, card.bottom, 6.0),
+                                &cb,
+                            );
+                        }
+                        draw_action_icon(
+                            &rt,
+                            *action,
+                            card.left + 8.0,
+                            card.top + 9.0,
+                            pal.accent,
+                            pal.text_secondary,
+                            pal.accent_soft,
+                        );
+                        draw_text(
+                            &rt,
+                            action.short_label(),
+                            &st.d2d.font_caption,
+                            D2D_RECT_F {
+                                left: card.left + 35.0,
+                                top: card.top,
+                                right: card.right - 50.0,
+                                bottom: card.bottom,
+                            },
+                            pal.text_primary,
+                            DWRITE_TEXT_ALIGNMENT_LEADING,
+                        );
+                        let key_text = format_vk_label(chords.get(*action));
+                        let krc = D2D_RECT_F {
+                            left: card.right - 46.0,
+                            top: card.top + 7.0,
+                            right: card.right - 8.0,
+                            bottom: card.bottom - 7.0,
+                        };
+                        if let Some(kb) = brush(&rt, pal.accent_soft) {
+                            rt.FillRoundedRectangle(
+                                &rrect(krc.left, krc.top, krc.right, krc.bottom, 4.0),
+                                &kb,
+                            );
+                        }
+                        if let Some(kbb) = brush(&rt, pal.accent.with_alpha(0.45)) {
+                            rt.DrawRoundedRectangle(
+                                &rrect(krc.left, krc.top, krc.right, krc.bottom, 4.0),
+                                &kbb,
+                                1.0,
+                                None,
+                            );
+                        }
+                        draw_text(
+                            &rt,
+                            &key_text,
+                            &st.d2d.font_caption,
+                            krc,
+                            pal.accent,
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
+                    }
+                }
+                OsdContent::RevertConfirm {
+                    mode,
+                    total_ms,
+                    started_at,
+                } => {
+                    let elapsed_ms = started_at.elapsed().as_millis() as u32;
+                    let remain_ms = total_ms.saturating_sub(elapsed_ms);
+                    let frac = (remain_ms as f32 / total_ms.max(1) as f32).clamp(0.0, 1.0);
+                    let secs_left = (remain_ms as f32 / 1000.0).ceil() as u32;
+
                     draw_mode_glyph(
                         &rt,
                         mode,
@@ -385,7 +656,7 @@ fn paint_osd(st: &mut OsdState) {
                     );
                     draw_text(
                         &rt,
-                        &format!("{seconds_left} sn içinde geri alınacak (Esc: geri al)"),
+                        &format!("{secs_left} sn içinde geri alınacak (Esc: geri al)"),
                         &st.d2d.font_caption,
                         D2D_RECT_F {
                             left: 68.0,
@@ -466,6 +737,27 @@ fn paint_osd(st: &mut OsdState) {
                         pal.text_primary,
                         DWRITE_TEXT_ALIGNMENT_CENTER,
                     );
+
+                    // Real smooth progress bar along the bottom edge
+                    let track_left = 14.0;
+                    let track_right = w - 14.0;
+                    let track_top = h - 9.0;
+                    let track_bot = h - 5.0;
+                    if let Some(tb) = brush(&rt, pal.border_subtle) {
+                        rt.FillRoundedRectangle(
+                            &rrect(track_left, track_top, track_right, track_bot, 2.0),
+                            &tb,
+                        );
+                    }
+                    let fill_right = track_left + (track_right - track_left) * frac;
+                    if fill_right > track_left + 1.0 {
+                        if let Some(fb) = brush(&rt, pal.accent) {
+                            rt.FillRoundedRectangle(
+                                &rrect(track_left, track_top, fill_right, track_bot, 2.0),
+                                &fb,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -489,7 +781,7 @@ unsafe extern "system" fn osd_wnd_proc(
                     paint_osd(st);
                 }
             });
-            let _ = windows::Win32::Graphics::Gdi::ValidateRect(hwnd, None);
+            let _ = ValidateRect(hwnd, None);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -502,24 +794,23 @@ unsafe extern "system" fn osd_wnd_proc(
                             let _ = ShowWindow(hwnd, SW_HIDE);
                             st.content = None;
                         }
-                        TIMER_REVERT_TICK => {
-                            if let Some(OsdContent::RevertConfirm { mode, seconds_left }) =
-                                st.content.clone()
+                        TIMER_REVERT_SMOOTH => {
+                            if let Some(OsdContent::RevertConfirm {
+                                total_ms,
+                                started_at,
+                                ..
+                            }) = st.content.clone()
                             {
-                                if seconds_left <= 1 {
-                                    let _ = KillTimer(hwnd, TIMER_REVERT_TICK);
+                                if started_at.elapsed().as_millis() as u32 >= total_ms {
+                                    let _ = KillTimer(hwnd, TIMER_REVERT_SMOOTH);
                                     let _ = ShowWindow(hwnd, SW_HIDE);
                                     st.content = None;
                                     revert_now = Some(st.main_hwnd);
                                 } else {
-                                    st.content = Some(OsdContent::RevertConfirm {
-                                        mode,
-                                        seconds_left: seconds_left - 1,
-                                    });
                                     let _ = InvalidateRect(hwnd, None, false);
                                 }
                             } else {
-                                let _ = KillTimer(hwnd, TIMER_REVERT_TICK);
+                                let _ = KillTimer(hwnd, TIMER_REVERT_SMOOTH);
                             }
                         }
                         _ => {}
@@ -551,9 +842,7 @@ unsafe extern "system" fn osd_wnd_proc(
                         } else {
                             IDC_ARROW
                         };
-                        let _ = windows::Win32::UI::WindowsAndMessaging::SetCursor(
-                            LoadCursorW(None, cursor).unwrap_or_default(),
-                        );
+                        let _ = SetCursor(LoadCursorW(None, cursor).unwrap_or_default());
                     } else {
                         st.hover_btn = 0;
                     }
@@ -574,12 +863,12 @@ unsafe extern "system" fn osd_wnd_proc(
                     if matches!(st.content, Some(OsdContent::RevertConfirm { .. })) {
                         if hit(px, py, st.keep_rect) {
                             action = Some((st.main_hwnd, WM_OSD_KEEP));
-                            let _ = KillTimer(hwnd, TIMER_REVERT_TICK);
+                            let _ = KillTimer(hwnd, TIMER_REVERT_SMOOTH);
                             let _ = ShowWindow(hwnd, SW_HIDE);
                             st.content = None;
                         } else if hit(px, py, st.revert_rect) {
                             action = Some((st.main_hwnd, WM_OSD_REVERT));
-                            let _ = KillTimer(hwnd, TIMER_REVERT_TICK);
+                            let _ = KillTimer(hwnd, TIMER_REVERT_SMOOTH);
                             let _ = ShowWindow(hwnd, SW_HIDE);
                             st.content = None;
                         }

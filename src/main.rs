@@ -9,29 +9,34 @@ mod ui_flyout;
 mod ui_osd;
 mod ui_settings;
 
-use config::{is_autostart_enabled, set_autostart_enabled, AppConfig, DisplayMode};
+use config::{is_autostart_enabled, set_autostart_enabled, AppConfig, ChordAction, DisplayMode};
 use display::{
-    cycle_primary_display, enumerate_monitors, get_current_topology, set_primary_display,
-    set_topology,
+    cycle_primary_display, enumerate_monitors, get_current_topology,
+    list_running_process_names, move_foreground_window_to_next_monitor, set_primary_display,
+    set_refresh_rate, set_topology,
 };
 use icon::create_tray_icon;
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use theme::is_system_dark;
 use ui_flyout::{
-    create_flyout_window, hide_flyout, set_flyout_theme, toggle_flyout, WM_FLYOUT_EXIT,
-    WM_FLYOUT_OPEN_SETTINGS, WM_FLYOUT_SET_MODE, WM_FLYOUT_SET_PRIMARY,
+    create_flyout_window, hide_flyout, set_flyout_theme, toggle_flyout, WM_FLYOUT_CYCLE_HZ,
+    WM_FLYOUT_EXIT, WM_FLYOUT_OPEN_SETTINGS, WM_FLYOUT_SET_MODE, WM_FLYOUT_SET_PRIMARY,
 };
 use ui_osd::{
-    create_osd_window, hide_osd, is_revert_active, set_osd_theme, show_osd_info, show_osd_preview,
-    show_osd_revert, WM_OSD_KEEP, WM_OSD_REVERT,
+    create_osd_window, hide_osd, is_revert_active, set_osd_theme, show_osd_chord_armed,
+    show_osd_info, show_osd_preview, show_osd_revert, toggle_osd_shortcuts, WM_OSD_KEEP,
+    WM_OSD_REVERT,
 };
 use ui_settings::{
     create_settings_window, get_settings_config, open_settings_window, WM_SETTINGS_CHANGED,
 };
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -39,7 +44,10 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_ESCAPE,
+    GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS, INPUT,
+    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_BACK,
+    VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
@@ -50,21 +58,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
     SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSLLHOOKSTRUCT, MSG, TPM_BOTTOMALIGN,
-    TPM_RIGHTBUTTON, WH_MOUSE_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSW,
+    KBDLLHOOKSTRUCT, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSLLHOOKSTRUCT, MSG,
+    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
 };
 
 const TRAY_ICON_ID: u32 = 1;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_HOOK_WHEEL: u32 = WM_APP + 2;
+const WM_CHORD_ARMED: u32 = WM_APP + 3;
+const WM_CHORD_KEY: u32 = WM_APP + 4;
+const WM_CHORD_CANCEL: u32 = WM_APP + 5;
 
 const TIMER_SCROLL_APPLY: usize = 100;
+const TIMER_CHORD_TIMEOUT: usize = 101;
+const TIMER_APP_RULES: usize = 102;
 
-const HK_ID_NEXT_MODE: i32 = 1;
-const HK_ID_PREV_MODE: i32 = 2;
-const HK_ID_PRIMARY: i32 = 3;
 const HK_ID_REVERT_ESC: i32 = 4;
 
 const MENU_OPEN_FLYOUT: usize = 1001;
@@ -72,9 +82,16 @@ const MENU_OPEN_SETTINGS: usize = 1002;
 const MENU_AUTOSTART: usize = 1003;
 const MENU_EXIT: usize = 1004;
 
+const CHORD_TIMEOUT_MS: u64 = 4000;
+
 static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
-static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static KEY_HOOK: AtomicIsize = AtomicIsize::new(0);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+static HOTKEYS_ENABLED: AtomicBool = AtomicBool::new(true);
+static CHORD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CHORD_ARMED_AT_MS: AtomicU64 = AtomicU64::new(0);
 
 struct AppState {
     hwnd: HWND,
@@ -82,14 +99,23 @@ struct AppState {
     current_mode: DisplayMode,
     pending_mode: Option<DisplayMode>,
     previous_mode: Option<DisplayMode>,
+    shift_mclick_prev: Option<DisplayMode>,
+    auto_rule_prev: Option<DisplayMode>,
+    auto_rule_active: bool,
     current_icon: HICON,
     tray_added: bool,
-    hotkeys_registered: bool,
     esc_registered: bool,
 }
 
 thread_local! {
     static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn copy_tip(tip: &str) -> [u16; 128] {
@@ -152,41 +178,6 @@ fn refresh_tray(st: &mut AppState) {
         }
     }
     st.current_icon = new_icon;
-}
-
-fn sync_hotkeys(st: &mut AppState) {
-    unsafe {
-        if st.hotkeys_registered {
-            let _ = UnregisterHotKey(st.hwnd, HK_ID_NEXT_MODE);
-            let _ = UnregisterHotKey(st.hwnd, HK_ID_PREV_MODE);
-            let _ = UnregisterHotKey(st.hwnd, HK_ID_PRIMARY);
-            st.hotkeys_registered = false;
-        }
-        if st.config.hotkeys_enabled {
-            let ok1 = RegisterHotKey(
-                st.hwnd,
-                HK_ID_NEXT_MODE,
-                HOT_KEY_MODIFIERS(st.config.hotkey_next_mod),
-                st.config.hotkey_next_vk,
-            )
-            .is_ok();
-            let ok2 = RegisterHotKey(
-                st.hwnd,
-                HK_ID_PREV_MODE,
-                HOT_KEY_MODIFIERS(st.config.hotkey_prev_mod),
-                st.config.hotkey_prev_vk,
-            )
-            .is_ok();
-            let ok3 = RegisterHotKey(
-                st.hwnd,
-                HK_ID_PRIMARY,
-                HOT_KEY_MODIFIERS(st.config.hotkey_primary_mod),
-                st.config.hotkey_primary_vk,
-            )
-            .is_ok();
-            st.hotkeys_registered = ok1 || ok2 || ok3;
-        }
-    }
 }
 
 fn set_esc_hotkey(st: &mut AppState, enable: bool) {
@@ -272,6 +263,100 @@ fn handle_cycle_primary(st: &mut AppState) {
     }
 }
 
+fn handle_shift_middle_click(st: &mut AppState) {
+    let cur = get_current_topology();
+    if cur == DisplayMode::Internal {
+        if let Some(prev) = st.shift_mclick_prev.take() {
+            apply_mode(st, prev, false);
+        } else {
+            apply_mode(st, DisplayMode::Extend, false);
+        }
+    } else {
+        st.shift_mclick_prev = Some(cur);
+        apply_mode(st, DisplayMode::Internal, false);
+    }
+}
+
+fn handle_chord_action(st: &mut AppState, action: ChordAction) {
+    match action {
+        ChordAction::ShowShortcuts => toggle_osd_shortcuts(st.config.chords.clone()),
+        ChordAction::MoveWindow => match move_foreground_window_to_next_monitor() {
+            Ok(dest) => show_osd_info("Pencere taşındı", dest),
+            Err(e) => show_osd_info("Pencere taşınamadı", e),
+        },
+        ChordAction::NextMode => {
+            let next = st.config.cycle_mode(get_current_topology(), true);
+            apply_mode(st, next, true);
+        }
+        ChordAction::PrevMode => {
+            let prev = st.config.cycle_mode(get_current_topology(), false);
+            apply_mode(st, prev, true);
+        }
+        ChordAction::CyclePrimary => handle_cycle_primary(st),
+        ChordAction::ModeInternal => apply_mode(st, DisplayMode::Internal, true),
+        ChordAction::ModeClone => apply_mode(st, DisplayMode::Clone, true),
+        ChordAction::ModeExtend => apply_mode(st, DisplayMode::Extend, true),
+        ChordAction::ModeExternal => apply_mode(st, DisplayMode::External, true),
+    }
+}
+
+fn evaluate_app_rules(st: &mut AppState) {
+    if !st.config.app_rules_enabled || st.config.app_rules.is_empty() {
+        return;
+    }
+    let running = list_running_process_names();
+    let matched = st
+        .config
+        .app_rules
+        .iter()
+        .find(|r| r.enabled && running.contains(&r.exe_name.to_lowercase()))
+        .cloned();
+
+    match matched {
+        Some(rule) => {
+            if !st.auto_rule_active {
+                let cur = get_current_topology();
+                if cur != rule.mode {
+                    st.auto_rule_prev = Some(cur);
+                    st.auto_rule_active = true;
+                    if set_topology(rule.mode).is_ok() {
+                        refresh_tray(st);
+                        show_osd_info(
+                            format!("Otomatik: {}", rule.mode.label()),
+                            rule.exe_name,
+                        );
+                    }
+                } else {
+                    st.auto_rule_active = true;
+                }
+            }
+        }
+        None => {
+            if st.auto_rule_active {
+                st.auto_rule_active = false;
+                if let Some(prev) = st.auto_rule_prev.take() {
+                    if get_current_topology() != prev && set_topology(prev).is_ok() {
+                        refresh_tray(st);
+                        show_osd_info("Otomatik kural bitti", format!("{} moduna dönüldü", prev.label()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sync_rules_timer(st: &AppState) {
+    unsafe {
+        let has_enabled =
+            st.config.app_rules_enabled && st.config.app_rules.iter().any(|r| r.enabled);
+        if has_enabled {
+            let _ = SetTimer(st.hwnd, TIMER_APP_RULES, 2000, None);
+        } else {
+            let _ = KillTimer(st.hwnd, TIMER_APP_RULES);
+        }
+    }
+}
+
 fn show_context_menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
@@ -297,6 +382,101 @@ fn show_context_menu(hwnd: HWND) {
     }
 }
 
+// Neutral unassigned VK so releasing Win after a swallowed chord does not open the Start menu
+unsafe fn mask_win_key_release() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0xE8),
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0xE8),
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+}
+
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        x if x == VK_LWIN.0
+            || x == VK_RWIN.0
+            || x == VK_CONTROL.0
+            || x == VK_LCONTROL.0
+            || x == VK_RCONTROL.0
+            || x == VK_SHIFT.0
+            || x == VK_LSHIFT.0
+            || x == VK_RSHIFT.0
+            || x == VK_MENU.0
+            || x == VK_LMENU.0
+            || x == VK_RMENU.0
+            || x == 0xE8
+    )
+}
+
+unsafe extern "system" fn key_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && HOTKEYS_ENABLED.load(Ordering::Relaxed) {
+        let msg = wparam.0 as u32;
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let vk = kb.vkCode as u16;
+            let raw_hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed);
+
+            if CHORD_ACTIVE.load(Ordering::Relaxed) {
+                let elapsed = now_ms().saturating_sub(CHORD_ARMED_AT_MS.load(Ordering::Relaxed));
+                if elapsed > CHORD_TIMEOUT_MS {
+                    CHORD_ACTIVE.store(false, Ordering::Relaxed);
+                } else if !is_modifier_vk(vk) {
+                    CHORD_ACTIVE.store(false, Ordering::Relaxed);
+                    // Swallow the key even if Win is still held down so Win+. never opens Emoji Picker
+                    mask_win_key_release();
+                    if raw_hwnd != 0 {
+                        let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+                        if vk == VK_ESCAPE.0 {
+                            let _ = PostMessageW(hwnd, WM_CHORD_CANCEL, WPARAM(0), LPARAM(0));
+                        } else {
+                            let _ = PostMessageW(hwnd, WM_CHORD_KEY, WPARAM(vk as usize), LPARAM(0));
+                        }
+                    }
+                    return LRESULT(1);
+                }
+            } else if vk == VK_BACK.0 {
+                let lwin = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0;
+                let rwin = (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                if lwin || rwin {
+                    CHORD_ACTIVE.store(true, Ordering::Relaxed);
+                    CHORD_ARMED_AT_MS.store(now_ms(), Ordering::Relaxed);
+                    mask_win_key_release();
+                    if raw_hwnd != 0 {
+                        let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+                        let _ = PostMessageW(hwnd, WM_CHORD_ARMED, WPARAM(0), LPARAM(0));
+                    }
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    let hook = HHOOK(KEY_HOOK.load(Ordering::Relaxed) as *mut std::ffi::c_void);
+    CallNextHookEx(hook, code, wparam, lparam)
+}
+
 unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_MOUSEWHEEL {
         let raw = MAIN_HWND_RAW.load(Ordering::Relaxed);
@@ -312,7 +492,6 @@ unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     let delta = ((info.mouseData >> 16) as i16) as isize;
                     if delta != 0 {
                         let _ = PostMessageW(hwnd, WM_HOOK_WHEEL, WPARAM(delta as usize), LPARAM(0));
-                        // Swallow the wheel event so the taskbar or background app does not scroll
                         return LRESULT(1);
                     }
                 }
@@ -345,24 +524,24 @@ unsafe extern "system" fn main_wnd_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
                 WM_LBUTTONUP => {
-                    APP_STATE.with(|cell| {
-                        if let Some(st) = cell.borrow().as_ref() {
-                            let mut anchor = POINT::default();
-                            if let Some(rc) = get_tray_rect(hwnd) {
-                                anchor.x = (rc.left + rc.right) / 2;
-                                anchor.y = rc.top;
-                            } else {
-                                let _ = GetCursorPos(&mut anchor);
-                            }
-                            toggle_flyout(anchor, get_current_topology(), enumerate_monitors());
-                            let _ = st;
-                        }
-                    });
+                    let mut anchor = POINT::default();
+                    if let Some(rc) = get_tray_rect(hwnd) {
+                        anchor.x = (rc.left + rc.right) / 2;
+                        anchor.y = rc.top;
+                    } else {
+                        let _ = GetCursorPos(&mut anchor);
+                    }
+                    toggle_flyout(anchor, get_current_topology(), enumerate_monitors());
                 }
                 WM_MBUTTONUP => {
+                    let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
                     APP_STATE.with(|cell| {
                         if let Some(st) = cell.borrow_mut().as_mut() {
-                            handle_cycle_primary(st);
+                            if shift_down {
+                                handle_shift_middle_click(st);
+                            } else {
+                                handle_cycle_primary(st);
+                            }
                         }
                     });
                 }
@@ -383,16 +562,58 @@ unsafe extern "system" fn main_wnd_proc(
             });
             LRESULT(0)
         }
-        WM_TIMER => {
-            if wparam.0 == TIMER_SCROLL_APPLY {
-                let _ = KillTimer(hwnd, TIMER_SCROLL_APPLY);
-                APP_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        if let Some(target) = st.pending_mode.take() {
-                            apply_mode(st, target, true);
-                        }
+        WM_CHORD_ARMED => {
+            APP_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    show_osd_chord_armed(st.config.chords.show_shortcuts);
+                }
+            });
+            let _ = SetTimer(hwnd, TIMER_CHORD_TIMEOUT, CHORD_TIMEOUT_MS as u32, None);
+            LRESULT(0)
+        }
+        WM_CHORD_CANCEL => {
+            let _ = KillTimer(hwnd, TIMER_CHORD_TIMEOUT);
+            hide_osd();
+            LRESULT(0)
+        }
+        WM_CHORD_KEY => {
+            let _ = KillTimer(hwnd, TIMER_CHORD_TIMEOUT);
+            let vk = wparam.0 as u32;
+            APP_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    if let Some(action) = st.config.chords.find_action(vk) {
+                        handle_chord_action(st, action);
+                    } else {
+                        hide_osd();
                     }
-                });
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_SCROLL_APPLY => {
+                    let _ = KillTimer(hwnd, TIMER_SCROLL_APPLY);
+                    APP_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            if let Some(target) = st.pending_mode.take() {
+                                apply_mode(st, target, true);
+                            }
+                        }
+                    });
+                }
+                TIMER_CHORD_TIMEOUT => {
+                    let _ = KillTimer(hwnd, TIMER_CHORD_TIMEOUT);
+                    CHORD_ACTIVE.store(false, Ordering::Relaxed);
+                }
+                TIMER_APP_RULES => {
+                    APP_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            evaluate_app_rules(st);
+                        }
+                    });
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -448,6 +669,27 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_FLYOUT_CYCLE_HZ => {
+            let monitors = enumerate_monitors();
+            if let Some(mon) = monitors.get(wparam.0) {
+                if mon.available_hz.len() > 1 {
+                    let cur_pos = mon
+                        .available_hz
+                        .iter()
+                        .position(|&hz| hz == mon.refresh_hz)
+                        .unwrap_or(0);
+                    let next_hz = mon.available_hz[(cur_pos + 1) % mon.available_hz.len()];
+                    match set_refresh_rate(&mon.device_name, next_hz) {
+                        Ok(hz) => show_osd_info(
+                            format!("Yenileme hızı: {hz} Hz"),
+                            format!("Monitör {} · {}", mon.index, mon.friendly_name),
+                        ),
+                        Err(e) => show_osd_info("Hz değiştirilemedi", e),
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_FLYOUT_OPEN_SETTINGS => {
             APP_STATE.with(|cell| {
                 if let Some(st) = cell.borrow().as_ref() {
@@ -462,12 +704,13 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_SETTINGS_CHANGED => {
             if let Some(new_cfg) = get_settings_config() {
+                HOTKEYS_ENABLED.store(new_cfg.hotkeys_enabled, Ordering::Relaxed);
                 APP_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         st.config = new_cfg.clone();
                         set_osd_theme(new_cfg.theme);
                         set_flyout_theme(new_cfg.theme);
-                        sync_hotkeys(st);
+                        sync_rules_timer(st);
                         refresh_tray(st);
                     }
                 });
@@ -475,25 +718,19 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY => {
-            APP_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    match wparam.0 as i32 {
-                        HK_ID_NEXT_MODE => handle_scroll_step(st, true),
-                        HK_ID_PREV_MODE => handle_scroll_step(st, false),
-                        HK_ID_PRIMARY => handle_cycle_primary(st),
-                        HK_ID_REVERT_ESC => {
-                            hide_osd();
-                            set_esc_hotkey(st, false);
-                            if let Some(prev) = st.previous_mode.take() {
-                                let _ = set_topology(prev);
-                                refresh_tray(st);
-                                show_osd_info("Önceki moda dönüldü", prev.label());
-                            }
+            if wparam.0 as i32 == HK_ID_REVERT_ESC {
+                APP_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        hide_osd();
+                        set_esc_hotkey(st, false);
+                        if let Some(prev) = st.previous_mode.take() {
+                            let _ = set_topology(prev);
+                            refresh_tray(st);
+                            show_osd_info("Önceki moda dönüldü", prev.label());
                         }
-                        _ => {}
                     }
-                }
-            });
+                });
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -548,11 +785,6 @@ unsafe extern "system" fn main_wnd_proc(
             APP_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     set_esc_hotkey(st, false);
-                    if st.hotkeys_registered {
-                        let _ = UnregisterHotKey(st.hwnd, HK_ID_NEXT_MODE);
-                        let _ = UnregisterHotKey(st.hwnd, HK_ID_PREV_MODE);
-                        let _ = UnregisterHotKey(st.hwnd, HK_ID_PRIMARY);
-                    }
                     if st.tray_added {
                         let nid = NOTIFYICONDATAW {
                             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -578,7 +810,6 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        // Single-instance guard so two tray icons never appear side by side
         let _mutex = CreateMutexW(None, true, w!("Local\\SecondChance_SingleInstance_Mutex"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return;
@@ -618,6 +849,8 @@ fn main() {
         MAIN_HWND_RAW.store(hwnd.0 as isize, Ordering::Relaxed);
 
         let config = AppConfig::load();
+        HOTKEYS_ENABLED.store(config.hotkeys_enabled, Ordering::Relaxed);
+
         let _osd = create_osd_window(hwnd, config.theme);
         let _flyout = create_flyout_window(hwnd, config.theme);
         let _settings = create_settings_window(hwnd, config.clone());
@@ -629,19 +862,25 @@ fn main() {
                 current_mode: get_current_topology(),
                 pending_mode: None,
                 previous_mode: None,
+                shift_mclick_prev: None,
+                auto_rule_prev: None,
+                auto_rule_active: false,
                 current_icon: HICON::default(),
                 tray_added: false,
-                hotkeys_registered: false,
                 esc_registered: false,
             };
             refresh_tray(&mut st);
-            sync_hotkeys(&mut st);
+            sync_rules_timer(&st);
             *cell.borrow_mut() = Some(st);
         });
 
-        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), hinst, 0)
+        let mhook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), hinst, 0)
             .expect("Failed to install mouse wheel hook");
-        MOUSE_HOOK.store(hook.0 as isize, Ordering::Relaxed);
+        MOUSE_HOOK.store(mhook.0 as isize, Ordering::Relaxed);
+
+        let khook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_ll_proc), hinst, 0)
+            .expect("Failed to install keyboard chord hook");
+        KEY_HOOK.store(khook.0 as isize, Ordering::Relaxed);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -649,7 +888,8 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        let _ = UnhookWindowsHookEx(hook);
+        let _ = UnhookWindowsHookEx(khook);
+        let _ = UnhookWindowsHookEx(mhook);
         CoUninitialize();
     }
 }

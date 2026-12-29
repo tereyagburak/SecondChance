@@ -1,5 +1,5 @@
 use crate::config::DisplayMode;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem::size_of;
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::{
@@ -12,11 +12,22 @@ use windows::Win32::Devices::Display::{
     QDC_ONLY_ACTIVE_PATHS, SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
     SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL,
 };
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW,
-    CDS_NORESET, CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-    DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE,
-    ENUM_CURRENT_SETTINGS,
+    ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, GetMonitorInfoW,
+    MonitorFromWindow, CDS_NORESET, CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, DEVMODEW,
+    DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
+    DISPLAY_DEVICE_PRIMARY_DEVICE, DM_DISPLAYFREQUENCY, DM_POSITION, ENUM_CURRENT_SETTINGS,
+    ENUM_DISPLAY_SETTINGS_MODE, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
+    WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -28,6 +39,8 @@ pub struct MonitorInfo {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    pub refresh_hz: u32,
+    pub available_hz: Vec<u32>,
     pub is_primary: bool,
 }
 
@@ -179,6 +192,33 @@ fn friendly_names_by_gdi() -> HashMap<String, String> {
     map
 }
 
+fn list_supported_hz(wide_name: &[u16], width: u32, height: u32) -> Vec<u32> {
+    let mut rates = BTreeSet::new();
+    let mut idx = 0u32;
+    unsafe {
+        loop {
+            let mut dm = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsW(
+                PCWSTR(wide_name.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(idx),
+                &mut dm,
+            )
+            .as_bool()
+            {
+                break;
+            }
+            idx += 1;
+            if dm.dmPelsWidth == width && dm.dmPelsHeight == height && dm.dmDisplayFrequency >= 24 {
+                rates.insert(dm.dmDisplayFrequency);
+            }
+        }
+    }
+    rates.into_iter().collect()
+}
+
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     let names = friendly_names_by_gdi();
     let mut monitors = Vec::new();
@@ -219,17 +259,15 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
             }
 
             let pos = dm.Anonymous1.Anonymous2.dmPosition;
-            let friendly = names
-                .get(&device_name)
-                .cloned()
-                .unwrap_or_else(|| {
-                    let s = wide_to_string(&dd.DeviceString);
-                    if s.is_empty() {
-                        format!("Monitör {}", monitors.len() + 1)
-                    } else {
-                        s
-                    }
-                });
+            let available_hz = list_supported_hz(&wide_name, dm.dmPelsWidth, dm.dmPelsHeight);
+            let friendly = names.get(&device_name).cloned().unwrap_or_else(|| {
+                let s = wide_to_string(&dd.DeviceString);
+                if s.is_empty() {
+                    format!("Monitör {}", monitors.len() + 1)
+                } else {
+                    s
+                }
+            });
 
             monitors.push(MonitorInfo {
                 index: monitors.len() + 1,
@@ -239,12 +277,13 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
                 y: pos.y,
                 width: dm.dmPelsWidth,
                 height: dm.dmPelsHeight,
+                refresh_hz: dm.dmDisplayFrequency,
+                available_hz,
                 is_primary: (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0,
             });
         }
     }
 
-    // Order left-to-right then top-to-bottom so numbering stays predictable
     monitors.sort_by_key(|m| (m.x, m.y));
     for (i, m) in monitors.iter_mut().enumerate() {
         m.index = i + 1;
@@ -252,16 +291,51 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     monitors
 }
 
+pub fn set_refresh_rate(device_name: &str, hz: u32) -> Result<u32, String> {
+    let wide_name: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !EnumDisplaySettingsW(
+            PCWSTR(wide_name.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+        )
+        .as_bool()
+        {
+            return Err("Mevcut ekran ayarları okunamadı.".to_string());
+        }
+        dm.dmDisplayFrequency = hz;
+        dm.dmFields |= DM_DISPLAYFREQUENCY;
+        let res = ChangeDisplaySettingsExW(
+            PCWSTR(wide_name.as_ptr()),
+            Some(&dm),
+            None,
+            CDS_UPDATEREGISTRY,
+            None,
+        );
+        if res != DISP_CHANGE_SUCCESSFUL {
+            return Err(describe_disp_change_error(res.0).to_string());
+        }
+        Ok(hz)
+    }
+}
+
 pub fn set_primary_display(target_device: &str) -> Result<MonitorInfo, String> {
     let monitors = enumerate_monitors();
     if monitors.len() < 2 {
-        return Err("Ana ekranı değiştirmek için en az 2 aktif monitör gerekli".to_string());
+        return Err("Ana ekranı değiştirmek için en az 2 aktif monitör gerekli.".to_string());
     }
     let target = monitors
         .iter()
         .find(|m| m.device_name == target_device)
         .cloned()
-        .ok_or_else(|| "Hedef monitör bulunamadı".to_string())?;
+        .ok_or_else(|| "Hedef monitör bulunamadı.".to_string())?;
 
     if target.is_primary {
         return Ok(target);
@@ -271,7 +345,6 @@ pub fn set_primary_display(target_device: &str) -> Result<MonitorInfo, String> {
     let offset_y = target.y;
 
     unsafe {
-        // Move the target monitor to (0, 0) with CDS_SET_PRIMARY first, then shift siblings.
         let mut ordered = monitors.clone();
         ordered.sort_by_key(|m| if m.device_name == target_device { 0 } else { 1 });
 
@@ -292,11 +365,11 @@ pub fn set_primary_display(target_device: &str) -> Result<MonitorInfo, String> {
             )
             .as_bool()
             {
-                return Err(format!("{} ayarları okunamadı", m.friendly_name));
+                return Err(format!("{} ayarları okunamadı.", m.friendly_name));
             }
             dm.Anonymous1.Anonymous2.dmPosition.x -= offset_x;
             dm.Anonymous1.Anonymous2.dmPosition.y -= offset_y;
-            dm.dmFields |= windows::Win32::Graphics::Gdi::DM_POSITION;
+            dm.dmFields |= DM_POSITION;
 
             let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
             if m.device_name == target_device {
@@ -334,13 +407,177 @@ pub fn set_primary_display(target_device: &str) -> Result<MonitorInfo, String> {
 pub fn cycle_primary_display() -> Result<MonitorInfo, String> {
     let mode = get_current_topology();
     if mode != DisplayMode::Extend {
-        return Err("Ana ekranı değiştirmek için Genişlet modunda olun".to_string());
+        return Err("Ana ekranı değiştirmek için Genişlet modunda olun.".to_string());
     }
     let monitors = enumerate_monitors();
     if monitors.len() < 2 {
-        return Err("Ana ekranı değiştirmek için en az 2 aktif monitör gerekli".to_string());
+        return Err("Ana ekranı değiştirmek için en az 2 aktif monitör gerekli.".to_string());
     }
     let current_idx = monitors.iter().position(|m| m.is_primary).unwrap_or(0);
     let next = &monitors[(current_idx + 1) % monitors.len()];
     set_primary_display(&next.device_name)
+}
+
+pub fn move_foreground_window_to_next_monitor() -> Result<String, String> {
+    let monitors = enumerate_monitors();
+    if monitors.len() < 2 {
+        return Err("Pencere taşımak için en az 2 aktif monitör gerekli.".to_string());
+    }
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return Err("Taşınacak aktif pencere bulunamadı.".to_string());
+        }
+
+        let cur_hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut cur_mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(cur_hmon, &mut cur_mi).as_bool() {
+            return Err("Mevcut monitör bilgisi alınamadı.".to_string());
+        }
+
+        let cur_idx = monitors
+            .iter()
+            .position(|m| {
+                m.x == cur_mi.rcMonitor.left && m.y == cur_mi.rcMonitor.top
+            })
+            .unwrap_or(0);
+        let target = &monitors[(cur_idx + 1) % monitors.len()];
+
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let _ = GetWindowPlacement(hwnd, &mut wp);
+        let was_maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+
+        if was_maximized {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut wr);
+        let win_w = (wr.right - wr.left).max(200);
+        let win_h = (wr.bottom - wr.top).max(120);
+
+        let src_w = (cur_mi.rcMonitor.right - cur_mi.rcMonitor.left).max(1) as f32;
+        let src_h = (cur_mi.rcMonitor.bottom - cur_mi.rcMonitor.top).max(1) as f32;
+        let rel_x = ((wr.left - cur_mi.rcMonitor.left) as f32 / src_w).clamp(0.0, 0.85);
+        let rel_y = ((wr.top - cur_mi.rcMonitor.top) as f32 / src_h).clamp(0.0, 0.85);
+
+        let dst_w = target.width as i32;
+        let dst_h = target.height as i32;
+        let new_w = win_w.min(dst_w);
+        let new_h = win_h.min(dst_h);
+        let new_x = target.x + (rel_x * dst_w as f32) as i32;
+        let new_y = target.y + (rel_y * dst_h as f32) as i32;
+
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            new_x,
+            new_y,
+            new_w,
+            new_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+
+        if was_maximized {
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+
+        Ok(format!("Monitör {} · {}", target.index, target.friendly_name))
+    }
+}
+
+pub fn list_running_process_names() -> HashSet<String> {
+    let mut set = HashSet::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return set;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let name = wide_to_string(&entry.szExeFile).to_lowercase();
+                if !name.is_empty() {
+                    set.insert(name);
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    set
+}
+
+pub fn list_visible_app_exes() -> Vec<String> {
+    let mut pid_to_name = HashMap::new();
+    unsafe {
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    let name = wide_to_string(&entry.szExeFile);
+                    if !name.is_empty() {
+                        pid_to_name.insert(entry.th32ProcessID, name);
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+
+    struct EnumCtx<'a> {
+        pid_to_name: &'a HashMap<u32, String>,
+        names: BTreeSet<String>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
+            return true.into();
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return true.into();
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let ctx = &mut *(lparam.0 as *mut EnumCtx<'_>);
+        if let Some(name) = ctx.pid_to_name.get(&pid) {
+            let lower = name.to_lowercase();
+            if lower != "secondchance.exe"
+                && lower != "explorer.exe"
+                && lower != "applicationframehost.exe"
+                && lower != "textinputhost.exe"
+                && lower != "shellexperiencehost.exe"
+            {
+                ctx.names.insert(name.clone());
+            }
+        }
+        true.into()
+    }
+
+    let mut ctx = EnumCtx {
+        pid_to_name: &pid_to_name,
+        names: BTreeSet::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.names.into_iter().collect()
 }

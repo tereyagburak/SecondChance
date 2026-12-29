@@ -16,17 +16,18 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, IsWindowVisible, LoadCursorW, PostMessageW,
-    RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW,
+    SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE,
+    WM_APP, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_FLYOUT_SET_MODE: u32 = WM_APP + 30;
 pub const WM_FLYOUT_SET_PRIMARY: u32 = WM_APP + 31;
 pub const WM_FLYOUT_OPEN_SETTINGS: u32 = WM_APP + 32;
 pub const WM_FLYOUT_EXIT: u32 = WM_APP + 33;
+pub const WM_FLYOUT_CYCLE_HZ: u32 = WM_APP + 34;
 
 #[derive(Clone)]
 struct HitZone {
@@ -38,6 +39,7 @@ struct HitZone {
 enum FlyoutAction {
     Mode(usize),
     Monitor(usize),
+    CycleHz(usize),
     Settings,
     Exit,
 }
@@ -79,7 +81,7 @@ pub fn create_flyout_window(main_hwnd: HWND, theme: ThemeMode) -> HWND {
             WS_POPUP,
             0,
             0,
-            320,
+            340,
             420,
             None,
             None,
@@ -142,8 +144,8 @@ pub fn toggle_flyout(anchor: POINT, current_mode: DisplayMode, monitors: Vec<Mon
 
                 let scale = dpi_scale(st.hwnd);
                 let mon_rows = st.monitors.len().max(1) as f32;
-                let logical_w = 320.0;
-                let logical_h = 52.0 + (4.0 * 52.0) + 38.0 + (mon_rows * 44.0) + 56.0;
+                let logical_w = 340.0;
+                let logical_h = 52.0 + (4.0 * 52.0) + 38.0 + (mon_rows * 48.0) + 56.0;
 
                 let w = (logical_w * scale) as i32;
                 let h = (logical_h * scale) as i32;
@@ -205,6 +207,9 @@ fn dispatch_action(st: &FlyoutState, action: FlyoutAction) {
             FlyoutAction::Monitor(idx) => {
                 let _ = PostMessageW(st.main_hwnd, WM_FLYOUT_SET_PRIMARY, WPARAM(idx), LPARAM(0));
             }
+            FlyoutAction::CycleHz(idx) => {
+                let _ = PostMessageW(st.main_hwnd, WM_FLYOUT_CYCLE_HZ, WPARAM(idx), LPARAM(0));
+            }
             FlyoutAction::Settings => {
                 let _ = PostMessageW(st.main_hwnd, WM_FLYOUT_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
             }
@@ -237,7 +242,6 @@ fn paint_flyout(st: &mut FlyoutState) {
             rt.DrawRoundedRectangle(&rrect(0.5, 0.5, w - 0.5, h - 0.5, 8.0), &bb, 1.0, None);
         }
 
-        // Header
         draw_text(
             &rt,
             "SecondChance",
@@ -290,7 +294,11 @@ fn paint_flyout(st: &mut FlyoutState) {
                 rt.FillRoundedRectangle(&rrect(row.left, row.top, row.right, row.bottom, 6.0), &b);
             }
             if selected || focused {
-                let stroke = if focused { pal.accent } else { pal.accent.with_alpha(0.55) };
+                let stroke = if focused {
+                    pal.accent
+                } else {
+                    pal.accent.with_alpha(0.55)
+                };
                 if let Some(sb) = brush(&rt, stroke) {
                     rt.DrawRoundedRectangle(
                         &rrect(row.left, row.top, row.right, row.bottom, 6.0),
@@ -363,7 +371,7 @@ fn paint_flyout(st: &mut FlyoutState) {
             y += 52.0;
         }
 
-        // Primary Monitor Section
+        // Primary Monitor & Hz Section
         y += 6.0;
         if let Some(div) = brush(&rt, pal.border_subtle) {
             rt.FillRectangle(
@@ -379,7 +387,7 @@ fn paint_flyout(st: &mut FlyoutState) {
         y += 8.0;
         draw_text(
             &rt,
-            "Ana Ekran",
+            "Ana Ekran · Yenileme Hızı (Hz)",
             &st.d2d.font_caption,
             D2D_RECT_F {
                 left: 16.0,
@@ -412,8 +420,21 @@ fn paint_flyout(st: &mut FlyoutState) {
                     left: 10.0,
                     top: y,
                     right: w - 10.0,
-                    bottom: y + 38.0,
+                    bottom: y + 42.0,
                 };
+                let hz_rc = D2D_RECT_F {
+                    left: row.right - 68.0,
+                    top: row.top + 8.0,
+                    right: row.right - 8.0,
+                    bottom: row.bottom - 8.0,
+                };
+                let mon_click_rc = D2D_RECT_F {
+                    left: row.left,
+                    top: row.top,
+                    right: hz_rc.left - 4.0,
+                    bottom: row.bottom,
+                };
+
                 let hovered = st.hover_idx == Some(zone_i);
                 let focused = st.focus_idx == zone_i;
                 let bg = if mon.is_primary {
@@ -447,47 +468,77 @@ fn paint_flyout(st: &mut FlyoutState) {
                     &st.d2d.font_body,
                     D2D_RECT_F {
                         left: row.left + 12.0,
-                        top: row.top,
-                        right: row.right - 92.0,
-                        bottom: row.bottom,
+                        top: row.top + 2.0,
+                        right: hz_rc.left - 8.0,
+                        bottom: row.top + 23.0,
                     },
                     pal.text_primary,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                 );
-                let badge = if mon.is_primary {
-                    "Ana"
-                } else {
-                    "Seç"
-                };
-                let res_text = if mon.is_primary {
-                    badge.to_string()
+                let meta = if mon.is_primary {
+                    format!("Ana · {}×{}", mon.width, mon.height)
                 } else {
                     format!("{}×{}", mon.width, mon.height)
                 };
                 draw_text(
                     &rt,
-                    &res_text,
+                    &meta,
                     &st.d2d.font_caption,
                     D2D_RECT_F {
-                        left: row.right - 90.0,
-                        top: row.top,
-                        right: row.right - 12.0,
-                        bottom: row.bottom,
+                        left: row.left + 12.0,
+                        top: row.top + 21.0,
+                        right: hz_rc.left - 8.0,
+                        bottom: row.bottom - 2.0,
                     },
                     if mon.is_primary {
                         pal.accent
                     } else {
                         pal.text_secondary
                     },
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
                 );
 
                 st.zones.push(HitZone {
-                    rect: row,
+                    rect: mon_click_rc,
                     action: FlyoutAction::Monitor(i),
                 });
                 zone_i += 1;
-                y += 44.0;
+
+                // Clickable Hz pill (cycles supported refresh rates for this monitor)
+                let hz_hover = st.hover_idx == Some(zone_i);
+                let can_cycle = mon.available_hz.len() > 1;
+                let hz_bg = if hz_hover && can_cycle {
+                    pal.accent
+                } else {
+                    pal.surface_active.with_alpha(0.65)
+                };
+                if let Some(hb) = brush(&rt, hz_bg) {
+                    rt.FillRoundedRectangle(
+                        &rrect(hz_rc.left, hz_rc.top, hz_rc.right, hz_rc.bottom, 5.0),
+                        &hb,
+                    );
+                }
+                draw_text(
+                    &rt,
+                    &format!("{} Hz", mon.refresh_hz),
+                    &st.d2d.font_caption,
+                    hz_rc,
+                    if hz_hover && can_cycle {
+                        pal.accent_text
+                    } else {
+                        pal.text_primary
+                    },
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+                if can_cycle {
+                    st.zones.push(HitZone {
+                        rect: hz_rc,
+                        action: FlyoutAction::CycleHz(i),
+                    });
+                    zone_i += 1;
+                }
+
+                y += 48.0;
             }
             let _ = y;
         }
@@ -535,7 +586,12 @@ fn paint_flyout(st: &mut FlyoutState) {
             }
             if focused {
                 if let Some(sb) = brush(&rt, pal.accent) {
-                    rt.DrawRoundedRectangle(&rrect(rc.left, rc.top, rc.right, rc.bottom, 6.0), &sb, 1.5, None);
+                    rt.DrawRoundedRectangle(
+                        &rrect(rc.left, rc.top, rc.right, rc.bottom, 6.0),
+                        &sb,
+                        1.5,
+                        None,
+                    );
                 }
             }
             draw_text(
@@ -622,6 +678,9 @@ unsafe extern "system" fn flyout_wnd_proc(
                     }
                     FlyoutAction::Monitor(idx) => {
                         let _ = PostMessageW(mwnd, WM_FLYOUT_SET_PRIMARY, WPARAM(idx), LPARAM(0));
+                    }
+                    FlyoutAction::CycleHz(idx) => {
+                        let _ = PostMessageW(mwnd, WM_FLYOUT_CYCLE_HZ, WPARAM(idx), LPARAM(0));
                     }
                     FlyoutAction::Settings => {
                         let _ = PostMessageW(mwnd, WM_FLYOUT_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
