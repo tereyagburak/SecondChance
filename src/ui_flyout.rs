@@ -57,7 +57,7 @@ struct FlyoutState {
     theme: ThemeMode,
     current_mode: DisplayMode,
     monitors: Vec<MonitorInfo>,
-    brightness: Vec<Option<u32>>,
+    brightness: Vec<Option<(u32, bool)>>,
     slider_rects: Vec<Option<D2D_RECT_F>>,
     dragging_mon: Option<usize>,
     last_ddc_push: Instant,
@@ -140,10 +140,10 @@ pub fn set_flyout_theme(theme: ThemeMode) {
 }
 
 pub fn toggle_flyout(anchor: POINT, current_mode: DisplayMode, monitors: Vec<MonitorInfo>) {
-    // Query DDC/CI brightness outside the RefCell borrow
-    let brightness: Vec<Option<u32>> = monitors
+    // Query HDR white level / DDC/CI brightness outside the RefCell borrow
+    let brightness: Vec<Option<(u32, bool)>> = monitors
         .iter()
-        .map(|m| get_brightness(m).map(|b| b.percent))
+        .map(|m| get_brightness(m).map(|b| (b.percent, b.is_hdr)))
         .collect();
     let bright_rows = brightness.iter().filter(|b| b.is_some()).count() as f32;
 
@@ -580,22 +580,23 @@ fn paint_flyout(st: &mut FlyoutState) {
 
                 y += 46.0;
 
-                // Optional DDC/CI hardware brightness slider for this monitor
-                if let Some(Some(pct)) = st.brightness.get(i).copied() {
+                // Optional HDR SDR-white or DDC/CI hardware brightness slider for this monitor
+                if let Some(Some((pct, is_hdr))) = st.brightness.get(i).copied() {
                     let srow = D2D_RECT_F {
                         left: 14.0,
                         top: y,
                         right: w - 14.0,
                         bottom: y + 24.0,
                     };
+                    let label = if is_hdr { "HDR Parlak" } else { "Parlaklık" };
                     draw_text(
                         &rt,
-                        "Parlaklık",
+                        label,
                         &st.d2d.font_caption,
                         D2D_RECT_F {
                             left: srow.left + 4.0,
                             top: srow.top,
-                            right: srow.left + 64.0,
+                            right: srow.left + 68.0,
                             bottom: srow.bottom,
                         },
                         pal.text_secondary,
@@ -603,7 +604,7 @@ fn paint_flyout(st: &mut FlyoutState) {
                     );
 
                     let track = D2D_RECT_F {
-                        left: srow.left + 68.0,
+                        left: srow.left + 72.0,
                         top: srow.top + 9.0,
                         right: srow.right - 44.0,
                         bottom: srow.top + 15.0,
@@ -753,16 +754,16 @@ fn apply_slider_at(st: &mut FlyoutState, mon_idx: usize, px: f32, force_hw: bool
     };
     let frac = ((px - track.left) / (track.right - track.left).max(1.0)).clamp(0.0, 1.0);
     let pct = (frac * 100.0).round() as u32;
-    let changed = st
+    let (changed, is_hdr) = st
         .brightness
         .get(mon_idx)
         .and_then(|v| *v)
-        .map(|old| old != pct)
-        .unwrap_or(false);
+        .map(|(old, hdr)| (old != pct, hdr))
+        .unwrap_or((false, false));
     if mon_idx < st.brightness.len() {
-        st.brightness[mon_idx] = Some(pct);
+        st.brightness[mon_idx] = Some((pct, is_hdr));
     }
-    let elapsed_ok = st.last_ddc_push.elapsed().as_millis() >= 45;
+    let elapsed_ok = is_hdr || st.last_ddc_push.elapsed().as_millis() >= 45;
     if (force_hw || (changed && elapsed_ok)) && mon_idx < st.monitors.len() {
         let _ = set_brightness(&st.monitors[mon_idx], pct);
         st.last_ddc_push = Instant::now();

@@ -6,8 +6,8 @@ fn main() {
         res.set("ProductName", "SecondChance");
         res.set("FileDescription", "SecondChance Ekran Gecis Araci");
         res.set("LegalCopyright", "SecondChance");
-        res.set("FileVersion", "1.7.0");
-        res.set("ProductVersion", "1.7.0");
+        res.set("FileVersion", "1.8.0");
+        res.set("ProductVersion", "1.8.0");
         res.compile().expect("Failed to compile Windows resources");
     }
 }

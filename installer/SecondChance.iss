@@ -1,5 +1,5 @@
 #define MyAppName "SecondChance"
-#define MyAppVersion "1.7.0"
+#define MyAppVersion "1.8.0"
 #define MyAppPublisher "SecondChance"
 #define MyAppExeName "SecondChance.exe"
 

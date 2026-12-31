@@ -25,7 +25,7 @@ use icon::create_tray_icon;
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use theme::is_system_dark;
 use ui_flyout::{
     create_flyout_window, hide_flyout, set_flyout_theme, toggle_flyout, WM_FLYOUT_CYCLE_HZ,
@@ -66,8 +66,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON,
     KBDLLHOOKSTRUCT, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSLLHOOKSTRUCT, MSG,
     TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -109,6 +109,9 @@ static CHORD_ARMED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static LEADER_PRESET_ID: AtomicU32 = AtomicU32::new(0);
 static CUSTOM_LEADER_MOD: AtomicU32 = AtomicU32::new(0);
 static CUSTOM_LEADER_VK: AtomicU32 = AtomicU32::new(0);
+static BRIGHTNESS_UP_VK: AtomicU32 = AtomicU32::new(0x26);
+static BRIGHTNESS_DOWN_VK: AtomicU32 = AtomicU32::new(0x28);
+static REPEAT_ACTIVE_VK: AtomicU32 = AtomicU32::new(0);
 
 fn sync_leader_atomics(cfg: &AppConfig) {
     HOTKEYS_ENABLED.store(cfg.hotkeys_enabled, Ordering::Relaxed);
@@ -116,6 +119,8 @@ fn sync_leader_atomics(cfg: &AppConfig) {
     AUDIO_OUTPUT_CYCLE_ENABLED.store(cfg.audio_output_cycle_enabled, Ordering::Relaxed);
     START_MCLICK_SEARCH_ENABLED.store(cfg.start_middle_click_search_enabled, Ordering::Relaxed);
     SHIFT_MCLICK_PRIMARY_ENABLED.store(cfg.shift_mclick_primary_enabled, Ordering::Relaxed);
+    BRIGHTNESS_UP_VK.store(cfg.chords.brightness_up, Ordering::Relaxed);
+    BRIGHTNESS_DOWN_VK.store(cfg.chords.brightness_down, Ordering::Relaxed);
     let pid = match cfg.leader_preset {
         LeaderPreset::WinBackspace => 0,
         LeaderPreset::AltGrRightShift => 1,
@@ -137,6 +142,8 @@ struct AppState {
     shift_mclick_prev: Option<DisplayMode>,
     auto_rule_prev: Option<DisplayMode>,
     auto_rule_active: bool,
+    brightness_cache: Vec<(String, u32, bool, Instant)>,
+    last_ddc_write: Instant,
     current_icon: HICON,
     tray_added: bool,
     esc_registered: bool,
@@ -314,7 +321,7 @@ fn handle_shift_middle_click(st: &mut AppState) {
     }
 }
 
-fn handle_chord_action(st: &mut AppState, action: ChordAction) {
+fn handle_chord_action(st: &mut AppState, action: ChordAction, is_repeat: bool) {
     let leader_label = st.config.leader_label();
     match action {
         ChordAction::ShowShortcuts => toggle_osd_shortcuts(st.config.chords.clone(), leader_label),
@@ -336,29 +343,72 @@ fn handle_chord_action(st: &mut AppState, action: ChordAction) {
         ChordAction::ModeExtend => apply_mode(st, DisplayMode::Extend, true),
         ChordAction::ModeExternal => apply_mode(st, DisplayMode::External, true),
         ChordAction::BrightnessUp | ChordAction::BrightnessDown => {
+            let step: i32 = if is_repeat { 5 } else { 10 };
             let delta: i32 = if matches!(action, ChordAction::BrightnessUp) {
-                10
+                step
             } else {
-                -10
+                -step
             };
             let monitors = enumerate_monitors();
             let mut updated = None;
+            let now = Instant::now();
             for mon in &monitors {
-                if let Some(b) = brightness::get_brightness(mon) {
-                    let next = (b.percent as i32 + delta).clamp(0, 100) as u32;
-                    if let Ok(applied) = brightness::set_brightness(mon, next) {
-                        updated = Some((mon.friendly_name.clone(), applied));
+                // Reuse cached level during key-hold repeats to avoid slow DDC/CI reads.
+                let cached = st
+                    .brightness_cache
+                    .iter()
+                    .find(|(dev, _, _, ts)| {
+                        *dev == mon.device_name && now.duration_since(*ts).as_millis() < 1500
+                    })
+                    .map(|(_, pct, is_hdr, _)| (*pct, *is_hdr));
+
+                let current = if is_repeat && cached.is_some() {
+                    cached
+                } else {
+                    brightness::get_brightness(mon).map(|b| (b.percent, b.is_hdr))
+                };
+
+                if let Some((cur_pct, is_hdr)) = current {
+                    let next = (cur_pct as i32 + delta).clamp(0, 100) as u32;
+                    let can_write =
+                        is_hdr || !is_repeat || now.duration_since(st.last_ddc_write).as_millis() >= 45;
+                    if can_write {
+                        if let Ok(applied) = brightness::set_brightness(mon, next) {
+                            if !is_hdr {
+                                st.last_ddc_write = now;
+                            }
+                            if let Some(entry) = st
+                                .brightness_cache
+                                .iter_mut()
+                                .find(|(dev, _, _, _)| *dev == mon.device_name)
+                            {
+                                entry.1 = applied;
+                                entry.2 = is_hdr;
+                                entry.3 = now;
+                            } else {
+                                st.brightness_cache
+                                    .push((mon.device_name.clone(), applied, is_hdr, now));
+                            }
+                            updated = Some((mon.friendly_name.clone(), applied, is_hdr));
+                        }
+                    } else {
+                        updated = Some((mon.friendly_name.clone(), cur_pct, is_hdr));
                     }
                 }
             }
             match updated {
-                Some((name, pct)) => {
-                    show_osd_info(format!("Parlaklık: {pct}%"), name);
+                Some((name, pct, is_hdr)) => {
+                    let title = if is_hdr {
+                        format!("HDR Parlaklık: {pct}%")
+                    } else {
+                        format!("Parlaklık: {pct}%")
+                    };
+                    show_osd_info(title, name);
                 }
                 None => {
                     show_osd_info(
                         "Parlaklık ayarlanamadı",
-                        "DDC/CI destekleyen monitör bulunamadı veya HDR açık.",
+                        "DDC/CI destekleyen veya HDR aktif monitör bulunamadı.",
                     );
                 }
             }
@@ -540,14 +590,31 @@ unsafe fn is_leader_trigger(vk: u16) -> (bool, bool) {
 unsafe extern "system" fn key_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
-        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let vk = kb.vkCode as u16;
-            let raw_hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed);
+        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let vk = kb.vkCode as u16;
+        let raw_hwnd = MAIN_HWND_RAW.load(Ordering::Relaxed);
+
+        if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+            let active_rep = REPEAT_ACTIVE_VK.load(Ordering::Relaxed) as u16;
+            if active_rep != 0 && vk == active_rep {
+                REPEAT_ACTIVE_VK.store(0, Ordering::Relaxed);
+                return LRESULT(1);
+            }
+        } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            // Continue repeating brightness while the bound key stays held down.
+            let active_rep = REPEAT_ACTIVE_VK.load(Ordering::Relaxed) as u16;
+            if active_rep != 0 && vk == active_rep {
+                if raw_hwnd != 0 {
+                    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+                    let _ = PostMessageW(hwnd, WM_CHORD_KEY, WPARAM(vk as usize), LPARAM(1));
+                }
+                return LRESULT(1);
+            }
 
             // Esc closes the Shortcuts OSD immediately regardless of window focus
             if vk == VK_ESCAPE.0 && SHORTCUTS_VISIBLE.load(Ordering::Relaxed) {
                 CHORD_ACTIVE.store(false, Ordering::Relaxed);
+                REPEAT_ACTIVE_VK.store(0, Ordering::Relaxed);
                 if raw_hwnd != 0 {
                     let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
                     let _ = PostMessageW(hwnd, WM_CHORD_CANCEL, WPARAM(0), LPARAM(0));
@@ -569,6 +636,11 @@ unsafe extern "system" fn key_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM)
                         CHORD_ACTIVE.store(false, Ordering::Relaxed);
                     } else if !is_modifier_vk(vk) {
                         CHORD_ACTIVE.store(false, Ordering::Relaxed);
+                        let is_brightness_vk = vk as u32 == BRIGHTNESS_UP_VK.load(Ordering::Relaxed)
+                            || vk as u32 == BRIGHTNESS_DOWN_VK.load(Ordering::Relaxed);
+                        if is_brightness_vk && vk != 0 {
+                            REPEAT_ACTIVE_VK.store(vk as u32, Ordering::Relaxed);
+                        }
                         // Swallow the key even if Win is still held so Win+. never opens Emoji Picker
                         if needs_win_mask
                             || (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
@@ -837,10 +909,11 @@ unsafe extern "system" fn main_wnd_proc(
         WM_CHORD_KEY => {
             let _ = KillTimer(hwnd, TIMER_CHORD_TIMEOUT);
             let vk = wparam.0 as u32;
+            let is_repeat = lparam.0 != 0;
             APP_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     if let Some(action) = st.config.chords.find_action(vk) {
-                        handle_chord_action(st, action);
+                        handle_chord_action(st, action, is_repeat);
                     } else {
                         hide_osd();
                     }
@@ -1152,6 +1225,8 @@ fn main() {
                 shift_mclick_prev: None,
                 auto_rule_prev: None,
                 auto_rule_active: false,
+                brightness_cache: Vec::new(),
+                last_ddc_write: Instant::now(),
                 current_icon: HICON::default(),
                 tray_added: false,
                 esc_registered: false,
