@@ -66,8 +66,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON,
     KBDLLHOOKSTRUCT, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSLLHOOKSTRUCT, MSG,
     TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, ENDSESSION_CLOSEAPP, ENDSESSION_LOGOFF,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -1138,6 +1139,25 @@ unsafe extern "system" fn main_wnd_proc(
                     refresh_tray(st);
                 }
             });
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            let ending = wparam.0 != 0;
+            let flags = lparam.0 as u32;
+            let is_shutdown =
+                ending && (flags & (ENDSESSION_LOGOFF | ENDSESSION_CLOSEAPP)) == 0;
+            if is_shutdown {
+                let enabled = APP_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .map(|s| s.config.power_off_on_shutdown)
+                        .unwrap_or(false)
+                });
+                if enabled {
+                    brightness::power_off_all_monitors(&enumerate_monitors());
+                }
+            }
             LRESULT(0)
         }
         WM_DESTROY => {

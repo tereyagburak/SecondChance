@@ -54,6 +54,7 @@ enum SettingsAction {
     ToggleAudioOutputCycle,
     ToggleStartMiddleSearch,
     ToggleShiftMclickPrimary,
+    TogglePowerOffOnShutdown,
     ToggleAutostart,
     SetTheme(ThemeMode),
     ToggleHotkeys,
@@ -600,7 +601,22 @@ fn paint_settings(st: &mut SettingsState) {
                 draw_toggle(&rt, sp_rc.right - 54.0, sp_rc.top + 8.0, st.config.shift_mclick_primary_enabled, pal.accent, pal.accent_text, pal.text_secondary, pal.text_secondary);
                 st.zones.push(Zone { rect: sp_rc, action: SettingsAction::ToggleShiftMclickPrimary });
                 zi += 1;
-                y += 48.0;
+                y += 40.0;
+
+                // Toggle: Power off monitors via DDC/CI VCP 0xD6 on Windows shutdown
+                let po_rc = D2D_RECT_F {
+                    left: pad,
+                    top: y,
+                    right: w - pad,
+                    bottom: y + 48.0,
+                };
+                draw_row_card(&rt, po_rc.left, po_rc.top, po_rc.right, po_rc.bottom, st.hover_idx == Some(zi), &pal);
+                draw_text(&rt, "Kapanışta monitörleri kapat", &st.d2d.font_body, D2D_RECT_F { left: po_rc.left + 14.0, top: po_rc.top + 6.0, right: po_rc.right - 70.0, bottom: po_rc.top + 26.0 }, pal.text_primary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                draw_text(&rt, "PC kapanırken DDC/CI ile standby yerine tam kapatır", &st.d2d.font_caption, D2D_RECT_F { left: po_rc.left + 14.0, top: po_rc.top + 24.0, right: po_rc.right - 70.0, bottom: po_rc.top + 42.0 }, pal.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                draw_toggle(&rt, po_rc.right - 54.0, po_rc.top + 14.0, st.config.power_off_on_shutdown, pal.accent, pal.accent_text, pal.text_secondary, pal.text_secondary);
+                st.zones.push(Zone { rect: po_rc, action: SettingsAction::TogglePowerOffOnShutdown });
+                zi += 1;
+                y += 56.0;
 
                 draw_section_label(&rt, &st.d2d, "Sistem ve görünüm", y, w, &pal);
                 y += 22.0;
@@ -1321,6 +1337,12 @@ unsafe extern "system" fn settings_wnd_proc(
                             SettingsAction::ToggleShiftMclickPrimary => {
                                 st.config.shift_mclick_primary_enabled =
                                     !st.config.shift_mclick_primary_enabled;
+                                st.config.save();
+                                notify_main = Some(st.main_hwnd);
+                            }
+                            SettingsAction::TogglePowerOffOnShutdown => {
+                                st.config.power_off_on_shutdown =
+                                    !st.config.power_off_on_shutdown;
                                 st.config.save();
                                 notify_main = Some(st.main_hwnd);
                             }

@@ -290,6 +290,7 @@ pub struct AppConfig {
     pub audio_output_cycle_enabled: bool,
     pub start_middle_click_search_enabled: bool,
     pub shift_mclick_primary_enabled: bool,
+    pub power_off_on_shutdown: bool,
     pub volume_step_pct: u32,
     pub theme: ThemeMode,
     pub hotkeys_enabled: bool,
@@ -313,6 +314,7 @@ impl Default for AppConfig {
             audio_output_cycle_enabled: true,
             start_middle_click_search_enabled: true,
             shift_mclick_primary_enabled: true,
+            power_off_on_shutdown: true,
             volume_step_pct: 5,
             theme: ThemeMode::System,
             // Leader key prevents global conflicts, kept toggleable in Settings

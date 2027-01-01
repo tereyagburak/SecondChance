@@ -55,6 +55,7 @@ extern "system" {
         pdw_maximum_brightness: *mut u32,
     ) -> BOOL;
     fn SetMonitorBrightness(h_monitor: HANDLE, dw_new_brightness: u32) -> BOOL;
+    fn SetVCPFeature(h_monitor: HANDLE, b_vcp_code: u8, dw_new_value: u32) -> BOOL;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -272,6 +273,35 @@ pub fn set_brightness(mon: &MonitorInfo, percent: u32) -> Result<u32, String> {
             Ok(pct)
         } else {
             Err("Monitör parlaklığı ayarlanamadı (DDC/CI kapalı olabilir).".to_string())
+        }
+    }
+}
+
+// Sends MCCS VCP 0xD6 (Power Mode): 0x05 = hard off, fallback 0x04 = DPM off.
+pub fn power_off_all_monitors(monitors: &[MonitorInfo]) {
+    for mon in monitors {
+        let hmon = hmonitor_for_info(mon);
+        unsafe {
+            let mut count = 0u32;
+            if !GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).as_bool() || count == 0 {
+                continue;
+            }
+            let mut list = vec![
+                PhysicalMonitor {
+                    h_physical_monitor: HANDLE::default(),
+                    sz_physical_monitor_description: [0; 128],
+                };
+                count as usize
+            ];
+            if !GetPhysicalMonitorsFromHMONITOR(hmon, count, list.as_mut_ptr()).as_bool() {
+                continue;
+            }
+            for pm in &list {
+                if !SetVCPFeature(pm.h_physical_monitor, 0xD6, 0x05).as_bool() {
+                    let _ = SetVCPFeature(pm.h_physical_monitor, 0xD6, 0x04);
+                }
+            }
+            let _ = DestroyPhysicalMonitors(count, list.as_ptr());
         }
     }
 }
